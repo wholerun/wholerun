@@ -1,0 +1,865 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"wholerun.dev/internal/settings"
+	"wholerun.dev/internal/state"
+	"wholerun.dev/internal/strictjson"
+)
+
+const testKey = "start-key-for-integration-tests"
+const principal = "private-principal-value"
+const secretArgument = "private-argument-value"
+const upstreamToken = "private-upstream-credential"
+
+// lockedBuffer is also used when a real server writes logs concurrently.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.String()
+}
+
+// fixture records HTTP traffic and durable state for integration tests.
+type fixture struct {
+	gateway     *Gateway
+	http        *httptest.Server
+	remote      *httptest.Server
+	store       *state.Store
+	stateDir    string
+	logs        lockedBuffer
+	mu          sync.Mutex
+	calls       []string
+	args        []string
+	sessions    []string
+	hook        func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error)
+	fault       atomic.Int32
+	redirects   atomic.Int32
+	destination *httptest.Server
+}
+
+func newFixture(
+	t *testing.T,
+	lifetime time.Duration,
+	hook func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error),
+) *fixture {
+	t.Helper()
+	f := &fixture{hook: hook}
+	server := mcp.NewServer(
+		&mcp.Implementation{Name: "test-server", Version: "1"},
+		&mcp.ServerOptions{
+			Logger:                    quiet,
+			PageSize:                  1,
+			SupportedProtocolVersions: []string{"2025-11-25"},
+		},
+	)
+	for _, name := range []string{"refund", "lookup", "hidden"} {
+		server.AddTool(&mcp.Tool{
+			Name:         name,
+			Description:  "description for " + name,
+			InputSchema:  map[string]any{"type": "object"},
+			OutputSchema: map[string]any{"type": "object"},
+			Meta:         mcp.Meta{"private": "metadata"},
+		}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			f.mu.Lock()
+			f.calls = append(f.calls, req.Params.Name)
+			f.args = append(f.args, string(req.Params.Arguments))
+			f.sessions = append(f.sessions, req.Session.ID())
+			f.mu.Unlock()
+			if f.hook != nil {
+				return f.hook(ctx, req)
+			}
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{&mcp.TextContent{
+					Text: "ok",
+					Meta: mcp.Meta{"private": "metadata"},
+				}},
+				StructuredContent: map[string]any{"ok": true},
+				Meta:              mcp.Meta{"private": "metadata"},
+				IsError:           false,
+			}, nil
+		})
+	}
+	handler := mcp.NewStreamableHTTPHandler(
+		func(*http.Request) *mcp.Server { return server },
+		&mcp.StreamableHTTPOptions{JSONResponse: true, Logger: quiet},
+	)
+	f.destination = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.redirects.Add(1)
+		http.Error(w, "unexpected redirect", 500)
+	}))
+	t.Cleanup(f.destination.Close)
+	f.remote = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirected" {
+			f.redirects.Add(1)
+			http.Error(w, "unexpected redirect", 500)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+upstreamToken {
+			http.Error(w, "missing credential", 401)
+			return
+		}
+		if r.Method == "POST" {
+			b, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(b))
+			var envelope struct {
+				Method string `json:"method"`
+			}
+			_ = json.Unmarshal(b, &envelope)
+			if envelope.Method == "tools/call" && f.fault.Load() != 0 {
+				f.mu.Lock()
+				f.calls = append(f.calls, "received")
+				f.mu.Unlock()
+				switch f.fault.Load() {
+				case 1:
+					conn, _, err := w.(http.Hijacker).Hijack()
+					if err == nil {
+						conn.Close()
+					}
+				case 2:
+					http.Error(w, "remote error "+secretArgument, 500)
+				case 3:
+					http.Redirect(w, r, f.destination.URL, http.StatusTemporaryRedirect)
+				case 4:
+					http.Redirect(w, r, "/redirected", http.StatusTemporaryRedirect)
+				}
+				return
+			}
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(f.remote.Close)
+	var err error
+	f.stateDir = filepath.Join(t.TempDir(), "state")
+	f.store, err = state.Open(f.stateDir, lifetime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.store.Close() })
+	cfg := &settings.Settings{
+		Servers: map[string]settings.Server{"shop": {URL: f.remote.URL, Token: upstreamToken}},
+		Tools:   map[string]settings.Tool{},
+	}
+	for _, name := range []string{"lookup", "refund"} {
+		cfg.Tools["shop/"+name] = settings.Tool{Server: "shop", Name: name, AgentName: "shop__" + name}
+	}
+	f.gateway, err = New(context.Background(), cfg, f.store, testKey, slog.New(slog.NewTextHandler(&f.logs, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.http = httptest.NewServer(f.gateway)
+	f.http.Client().Timeout = 5 * time.Second
+	t.Cleanup(f.gateway.Close)
+	t.Cleanup(f.http.Close)
+	return f
+}
+
+// credentials decodes a run creation response.
+type credentials struct {
+	RunID   string    `json:"run_id"`
+	Token   string    `json:"token"`
+	Expires time.Time `json:"expires_at"`
+}
+
+func (f *fixture) request(t *testing.T, method, path, token, body string, status int) []byte {
+	t.Helper()
+	req, err := http.NewRequest(method, f.http.URL+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	res, err := f.http.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	b, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.StatusCode != status {
+		t.Fatalf("%s %s: got %d, want %d", method, path, res.StatusCode, status)
+	}
+	if status == 201 && res.Header.Get("Cache-Control") != "no-store" {
+		t.Fatal("token reply may be cached")
+	}
+	return b
+}
+
+func (f *fixture) start(t *testing.T, tools ...string) credentials {
+	t.Helper()
+	b, _ := json.Marshal(map[string]any{"principal": principal, "tools": tools})
+	var c credentials
+	if err := json.Unmarshal(f.request(t, "POST", "/runs", testKey, string(b), 201), &c); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func (f *fixture) child(t *testing.T, token string, status int, tools ...string) credentials {
+	t.Helper()
+	b, _ := json.Marshal(map[string]any{"tools": tools})
+	data := f.request(t, "POST", "/runs/children", token, string(b), status)
+	var c credentials
+	if status == 201 {
+		if err := json.Unmarshal(data, &c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return c
+}
+
+// authTransport authenticates the test client.
+type authTransport struct {
+	token string
+	base  http.RoundTripper
+}
+
+func (a authTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("Authorization", "Bearer "+a.token)
+	return a.base.RoundTrip(r)
+}
+
+func (f *fixture) client(t *testing.T, token string) *mcp.ClientSession {
+	t.Helper()
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1"}, &mcp.ClientOptions{Logger: quiet})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint:             f.http.URL + "/mcp",
+		HTTPClient:           &http.Client{Transport: authTransport{token: token, base: tr}},
+		DisableStandaloneSSE: true,
+		MaxRetries:           -1,
+	}, nil)
+	if err != nil {
+		tr.CloseIdleConnections()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { session.Close(); tr.CloseIdleConnections() })
+	return session
+}
+
+func listed(t *testing.T, c *mcp.ClientSession) []string {
+	t.Helper()
+	r, err := c.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := []string{}
+	for _, tool := range r.Tools {
+		names = append(names, tool.Name)
+		if tool.OutputSchema != nil || tool.Meta != nil || tool.Description == "" || tool.InputSchema == nil {
+			t.Fatal("tool metadata was not filtered")
+		}
+	}
+	return names
+}
+
+func TestRuns(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, time.Hour, nil)
+	unauthorized := f.request(t, "POST", "/runs", "", `{}`, 401)
+	for _, token := range []string{"wrong", testKey + "x"} {
+		if !bytes.Equal(unauthorized, f.request(t, "POST", "/runs", token, `{}`, 401)) {
+			t.Fatal("different unauthorized response")
+		}
+	}
+	root := f.start(t, "shop/refund", "shop/lookup")
+	f.request(t, "POST", "/runs", root.Token, `{}`, 401)
+	for _, path := range []string{"/mcp", "/runs/children"} {
+		f.request(t, "POST", path, testKey, `{}`, 401)
+	}
+	f.request(t, "POST", "/runs", testKey, `{"principal":"p","tools":["shop/hidden"]}`, 400)
+	f.request(t, "POST", "/runs/children", root.Token, `{"tools":["shop/refund"],"principal":"replacement"}`, 400)
+	child := f.child(t, root.Token, 201, "shop/refund")
+	if !child.Expires.Equal(root.Expires) {
+		t.Fatal("child changed expiry")
+	}
+	grandchild := f.child(t, child.Token, 201, "shop/refund")
+	f.child(t, child.Token, 403, "shop/lookup")
+	f.child(t, child.Token, 403, "shop/hidden")
+	if got := listed(t, f.client(t, root.Token)); !slices.Equal(got, []string{"shop__lookup", "shop__refund"}) {
+		t.Fatal(got)
+	}
+	if got := listed(t, f.client(t, child.Token)); !slices.Equal(got, []string{"shop__refund"}) {
+		t.Fatal(got)
+	}
+	second := f.start(t, "shop/lookup")
+	if got := listed(t, f.client(t, second.Token)); !slices.Equal(got, []string{"shop__lookup"}) {
+		t.Fatal(got)
+	}
+	token := grandchild.Token
+	for depth := 2; depth < state.MaxDepth; depth++ {
+		token = f.child(t, token, 201, "shop/refund").Token
+	}
+	f.child(t, token, 503, "shop/refund")
+	f.request(t, "DELETE", "/runs", grandchild.Token, "", 204)
+	if !bytes.Equal(unauthorized, f.request(t, "POST", "/mcp", grandchild.Token, `{}`, 401)) {
+		t.Fatal("ended response differs")
+	}
+	f.request(t, "POST", "/mcp", token, `{}`, 401)
+	listed(t, f.client(t, child.Token))
+	listed(t, f.client(t, root.Token))
+	f.request(t, "DELETE", "/runs", child.Token, "", 204)
+	f.request(t, "POST", "/mcp", child.Token, `{}`, 401)
+	listed(t, f.client(t, root.Token))
+	f.request(t, "DELETE", "/runs", root.Token, "", 204)
+	f.request(t, "POST", "/mcp", root.Token, `{}`, 401)
+	listed(t, f.client(t, second.Token))
+	assertLogs(t, f.logs.String(), root.Token, child.Token, grandchild.Token, second.Token, token)
+}
+
+func assertLogs(t *testing.T, logs string, tokens ...string) {
+	t.Helper()
+	for _, value := range append(tokens, testKey, principal, secretArgument, upstreamToken) {
+		if value != "" && strings.Contains(logs, value) {
+			t.Fatal("sensitive value in logs")
+		}
+	}
+}
+
+func TestDenyByDefault(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, time.Hour, nil)
+	root := f.start(t, "shop/refund")
+	c := f.client(t, root.Token)
+	for _, name := range []string{"shop__hidden", "shop/hidden", "shop__lookup", "shop/lookup", "shop/refund", "refund", "other__refund"} {
+		_, err := c.CallTool(context.Background(), &mcp.CallToolParams{Name: name, Arguments: map[string]any{}})
+		if err == nil || !strings.Contains(err.Error(), refusal) {
+			t.Fatalf("%s was not refused with fixed message", name)
+		}
+	}
+	for _, body := range []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"Name":"shop__lookup"}}`,
+	} {
+		if reply := f.request(t, "POST", "/mcp", root.Token, body, 200); !bytes.Contains(reply, []byte(refusal)) {
+			t.Fatal("alternate spelling bypassed fixed refusal")
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.calls) != 0 {
+		t.Fatal("denied call reached server")
+	}
+}
+
+func TestStrictArguments(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, time.Hour, nil)
+	root := f.start(t, "shop/refund")
+	c := f.client(t, root.Token)
+	for _, args := range []string{`{"x":1,"x":2}`, `{"x":{"a":1,"a":2}}`, `{"x":[{"a":1,"a":2}]}`, `null`, `[]`, `1`} {
+		// Raw HTTP preserves duplicate members that a normal SDK client would collapse.
+		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shop__refund","arguments":` + args + `}}`
+		status := 400
+		if args == `null` || args == `[]` || args == `1` {
+			status = 200
+		}
+		reply := f.request(t, "POST", "/mcp", root.Token, body, status)
+		if status == 200 && !bytes.Contains(reply, []byte(refusal)) {
+			t.Fatal("nonobject accepted")
+		}
+	}
+	f.mu.Lock()
+	n := len(f.calls)
+	f.mu.Unlock()
+	if n != 0 {
+		t.Fatal("invalid call reached server")
+	}
+	args := `{ "z": 900719925474099312345678901234567890, ` +
+		`"decimal": 1.23456789012345678901234567890, "value":"` + secretArgument +
+		`", "markup":"<&>", "a": [1.00,1e+100] }`
+	result, err := c.CallTool(context.Background(), &mcp.CallToolParams{Name: "shop__refund", Arguments: json.RawMessage(args)})
+	if err != nil || result.IsError || result.StructuredContent == nil {
+		t.Fatalf("ordinary call failed: %v", err)
+	}
+	if result.Meta["private"] != nil || result.Content[0].(*mcp.TextContent).Meta != nil {
+		t.Fatal("result metadata leaked")
+	}
+	value, _ := strictjson.Decode([]byte(args))
+	want, _ := strictjson.Encode(value)
+	f.mu.Lock()
+	got := f.args[0]
+	f.mu.Unlock()
+	if got != string(want) {
+		t.Fatal("server did not receive the checked encoding")
+	}
+	_, err = c.CallTool(context.Background(), &mcp.CallToolParams{Name: "shop__refund"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.args[1] != "{}" {
+		t.Fatal("absent arguments not normalized")
+	}
+	if f.sessions[0] == f.sessions[1] {
+		t.Fatal("upstream session reused")
+	}
+	assertLogs(t, f.logs.String(), root.Token)
+}
+
+func TestToolErrorForwarded(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, time.Hour, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{
+			Content:           []mcp.Content{&mcp.TextContent{Text: secretArgument}},
+			StructuredContent: map[string]any{"failed": true},
+			IsError:           true,
+			Meta:              mcp.Meta{"private": "metadata"},
+		}, nil
+	})
+	root := f.start(t, "shop/refund")
+	result, err := f.client(t, root.Token).CallTool(context.Background(), &mcp.CallToolParams{Name: "shop__refund"})
+	if err != nil || !result.IsError || result.Content[0].(*mcp.TextContent).Text != secretArgument ||
+		result.StructuredContent.(map[string]any)["failed"] != true || result.Meta["private"] != nil {
+		t.Fatal("tool error was not forwarded correctly")
+	}
+	assertLogs(t, f.logs.String(), root.Token)
+}
+
+func TestStrictRequests(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, time.Hour, nil)
+	for _, body := range []string{
+		`null`, `[]`,
+		`{"principal":"a","principal":"b","tools":["shop/refund"]}`,
+		`{"principal":"a","Principal":"b","tools":["shop/refund"]}`,
+		`{"principal":"a","tools":["shop/refund"],"extra":true}`,
+		strings.Repeat(" ", settings.MaxBytes) + `{}`,
+	} {
+		f.request(t, "POST", "/runs", testKey, body, 400)
+	}
+	root := f.start(t, "shop/refund")
+	f.request(t, "POST", "/runs/children", root.Token, `{"tools":["shop/refund"],"tools":["shop/refund"]}`, 400)
+	for _, body := range []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"x":{"k":1,"k":2}}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list","method":"tools/call"}`,
+	} {
+		f.request(t, "POST", "/mcp", root.Token, body, 400)
+	}
+}
+
+func TestPrincipalTooLong(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, time.Hour, nil)
+	body, err := json.Marshal(map[string]any{
+		"principal": strings.Repeat("x", state.MaxNameBytes+1),
+		"tools":     []string{"shop/refund"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.request(t, "POST", "/runs", testKey, string(body), http.StatusBadRequest)
+}
+
+func TestNoRetryOrRedirect(t *testing.T) {
+	t.Parallel()
+	for mode := int32(1); mode <= 4; mode++ {
+		t.Run(fmt.Sprint(mode), func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t, time.Hour, nil)
+			root := f.start(t, "shop/refund")
+			c := f.client(t, root.Token)
+			f.fault.Store(mode)
+			_, err := c.CallTool(context.Background(), &mcp.CallToolParams{Name: "shop__refund", Arguments: map[string]any{"value": secretArgument}})
+			if err == nil || !strings.Contains(err.Error(), callFailure) || strings.Contains(err.Error(), secretArgument) {
+				t.Fatal("transport error was not fixed")
+			}
+			f.mu.Lock()
+			n := len(f.calls)
+			f.mu.Unlock()
+			if n != 1 || f.redirects.Load() != 0 {
+				t.Fatalf("calls=%d redirects=%d", n, f.redirects.Load())
+			}
+			if !strings.Contains(f.logs.String(), "category=transport") {
+				t.Fatal("missing safe diagnostic")
+			}
+			assertLogs(t, f.logs.String(), root.Token)
+		})
+	}
+}
+
+func TestEndDuringCall(t *testing.T) {
+	t.Parallel()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	f := newFixture(t, time.Hour, func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		close(entered)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: secretArgument}}}, nil
+	})
+	root := f.start(t, "shop/refund")
+	c := f.client(t, root.Token)
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.CallTool(context.Background(), &mcp.CallToolParams{Name: "shop__refund"})
+		done <- err
+	}()
+	<-entered
+	f.request(t, "DELETE", "/runs", root.Token, "", 204)
+	close(release)
+	if err := <-done; err == nil || strings.Contains(err.Error(), secretArgument) {
+		t.Fatal("ended result released")
+	}
+	assertLogs(t, f.logs.String(), root.Token)
+}
+
+func TestExpiredToken(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, 20*time.Millisecond, nil)
+	root := f.start(t, "shop/refund")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(root.Expires) {
+		if time.Now().After(deadline) {
+			t.Fatal("expiry deadline exceeded")
+		}
+		runtime.Gosched()
+	}
+	f.request(t, "POST", "/mcp", root.Token, `{}`, 401)
+}
+
+func TestInvalidStartKey(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, time.Hour, nil)
+	for _, key := range []string{
+		"", strings.Repeat("x", 19),
+		strings.Repeat("x", 20) + "\n",
+		strings.Repeat("x", 20) + "\t",
+		strings.Repeat("x", 20) + " ",
+		strings.Repeat("界", 7),
+	} {
+		g, err := New(context.Background(), f.gateway.settings, f.store, key, quiet)
+		if err == nil {
+			g.Close()
+			t.Fatal("invalid start key accepted")
+		}
+		if !strings.Contains(err.Error(), "WHOLERUN_START_KEY") {
+			t.Fatal("start key error did not name the environment variable")
+		}
+	}
+}
+
+func TestHostAndOrigin(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, time.Hour, nil)
+	for _, method := range []string{"GET", "POST", "DELETE"} {
+		for _, path := range []string{"/runs", "/runs/children", "/mcp", "/other"} {
+			for _, attack := range []string{"host", "origin", "fetch"} {
+				req, _ := http.NewRequest(method, f.http.URL+path, strings.NewReader(`{}`))
+				req.Header.Set("Authorization", "Bearer "+testKey)
+				switch attack {
+				case "host":
+					req.Host = "evil.test"
+				case "origin":
+					req.Header.Set("Origin", "https://evil.test")
+				case "fetch":
+					req.Header.Set("Sec-Fetch-Site", "cross-site")
+				}
+				res, err := f.http.Client().Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				res.Body.Close()
+				if res.StatusCode != 403 {
+					t.Fatalf("%s %s accepted", path, attack)
+				}
+			}
+		}
+	}
+}
+
+func TestFailedStore(t *testing.T) {
+	t.Parallel()
+	for _, failure := range []string{"closed", "failed"} {
+		t.Run(failure, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t, time.Hour, nil)
+			root := f.start(t, "shop/refund")
+			c := f.client(t, root.Token)
+			if failure == "closed" {
+				if err := f.store.Close(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.Remove(filepath.Join(f.stateDir, root.RunID+".run")); err != nil {
+					t.Fatal(err)
+				}
+				f.request(t, "DELETE", "/runs", root.Token, "", 503)
+				if f.store.Err() == nil {
+					t.Fatal("storage failure did not stop store")
+				}
+			}
+			f.request(t, "POST", "/runs", testKey, `{}`, 503)
+			f.request(t, "POST", "/runs/children", root.Token, `{"tools":["shop/refund"]}`, 503)
+			f.request(t, "DELETE", "/runs", root.Token, "", 503)
+			f.request(t, "POST", "/mcp", root.Token, `{}`, 503)
+			if _, err := c.CallTool(context.Background(), &mcp.CallToolParams{Name: "shop__refund"}); err == nil {
+				t.Fatal("failed storage accepted call")
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if len(f.calls) != 0 {
+				t.Fatal("call reached server with failed storage")
+			}
+			assertLogs(t, f.logs.String(), root.Token)
+		})
+	}
+}
+
+func TestCatalogErrors(t *testing.T) {
+	t.Parallel()
+	for _, schema := range []string{`null`, `{"type":"array"}`, `{"type":"object"}`} {
+		t.Run(schema, func(t *testing.T) {
+			t.Parallel()
+			// A wire server can advertise schemas which the SDK's AddTool would reject.
+			remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					ID     json.RawMessage `json:"id"`
+					Method string          `json:"method"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				w.Header().Set("Content-Type", "application/json")
+				var result any
+				switch req.Method {
+				case "initialize":
+					result = map[string]any{
+						"protocolVersion": "2025-11-25",
+						"capabilities":    map[string]any{"tools": map[string]any{}},
+						"serverInfo":      map[string]any{"name": "test", "version": "1"},
+					}
+				case "tools/list":
+					result = map[string]any{"tools": []any{map[string]any{"name": "refund", "inputSchema": json.RawMessage(schema)}}}
+				default:
+					w.WriteHeader(202)
+					return
+				}
+				writeJSON(w, 200, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+			}))
+			defer remote.Close()
+			store, err := state.Open(filepath.Join(t.TempDir(), "state"), time.Hour)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			name := "refund"
+			if schema == `{"type":"object"}` {
+				name = "missing"
+			}
+			cfg := &settings.Settings{
+				Servers: map[string]settings.Server{"shop": {URL: remote.URL}},
+				Tools: map[string]settings.Tool{
+					"shop/" + name: {
+						Server:    "shop",
+						Name:      name,
+						AgentName: "shop__" + name,
+					},
+				},
+			}
+			g, err := New(context.Background(), cfg, store, testKey, quiet)
+			if err == nil {
+				g.Close()
+				t.Fatal("invalid catalog accepted")
+			}
+			if !strings.Contains(err.Error(), "shop/"+name) {
+				t.Fatal("error did not name tool")
+			}
+		})
+	}
+}
+
+func TestResponseLimit(t *testing.T) {
+	t.Parallel()
+	for _, known := range []bool{true, false} {
+		t.Run(fmt.Sprint(known), func(t *testing.T) {
+			t.Parallel()
+			remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if known {
+					w.Header().Set("Content-Length", fmt.Sprint((16<<20)+1))
+				}
+				_, _ = io.CopyN(w, strings.NewReader(strings.Repeat("x", (16<<20)+1)), (16<<20)+1)
+			}))
+			defer remote.Close()
+			tr := http.DefaultTransport.(*http.Transport).Clone()
+			defer tr.CloseIdleConnections()
+			client := &http.Client{Transport: remoteTransport{base: tr}}
+			res, err := client.Get(remote.URL)
+			if err == nil {
+				_, err = io.Copy(io.Discard, res.Body)
+				res.Body.Close()
+			}
+			if err == nil {
+				t.Fatal("oversized response accepted")
+			}
+		})
+	}
+}
+
+func TestGoroutinesClose(t *testing.T) {
+	// Run alone so other parallel fixtures do not distort the baseline.
+	before := runtime.NumGoroutine()
+	for mode := int32(0); mode <= 4; mode++ {
+		t.Run(fmt.Sprint(mode), func(t *testing.T) {
+			f := newFixture(t, time.Hour, nil)
+			root := f.start(t, "shop/refund")
+			c := f.client(t, root.Token)
+			f.fault.Store(mode)
+			_, err := c.CallTool(context.Background(), &mcp.CallToolParams{Name: "shop__refund"})
+			if (err == nil) != (mode == 0) {
+				t.Fatal("unexpected lifecycle call result")
+			}
+		})
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for runtime.NumGoroutine() > before {
+		if time.Now().After(deadline) {
+			buf := make([]byte, 1<<20)
+			n := runtime.Stack(buf, true)
+			t.Fatalf("goroutines: before %d after %d\n%s", before, runtime.NumGoroutine(), buf[:n])
+		}
+		runtime.Gosched()
+	}
+}
+
+func TestHeaderMismatchNotRetried(t *testing.T) {
+	t.Parallel()
+	for _, mismatch := range []bool{false, true} {
+		t.Run(fmt.Sprint(mismatch), func(t *testing.T) {
+			t.Parallel()
+			server := mcp.NewServer(&mcp.Implementation{Name: "header-test", Version: "1"}, &mcp.ServerOptions{Logger: quiet})
+			add := func(header string) {
+				server.AddTool(&mcp.Tool{
+					Name:        "refund",
+					Description: "refund",
+					InputSchema: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"zone": map[string]any{"type": "string", "x-mcp-header": header},
+						},
+					},
+				}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
+				})
+			}
+			add("Zone")
+			handler := mcp.NewStreamableHTTPHandler(
+				func(*http.Request) *mcp.Server { return server },
+				&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, Logger: quiet},
+			)
+			var calls atomic.Int32
+			remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				r.Body = io.NopCloser(bytes.NewReader(b))
+				var req struct {
+					ID     json.RawMessage `json:"id"`
+					Method string          `json:"method"`
+				}
+				_ = json.Unmarshal(b, &req)
+				switch req.Method {
+				case "initialize":
+					// A peer may negotiate a newer version than the client's proposal.
+					writeJSON(w, 200, map[string]any{
+						"jsonrpc": "2.0", "id": req.ID,
+						"result": map[string]any{
+							"protocolVersion": mcp.SupportedProtocolVersions()[0],
+							"capabilities":    map[string]any{"tools": map[string]any{}},
+							"serverInfo":      map[string]any{"name": "header-test", "version": "1"},
+						},
+					})
+				case "tools/call":
+					calls.Add(1)
+					if mismatch {
+						add("Changed-Zone")
+						writeJSON(w, 200, map[string]any{
+							"jsonrpc": "2.0", "id": req.ID,
+							"error": map[string]any{
+								"code": mcp.CodeHeaderMismatch, "message": "header mismatch",
+							},
+						})
+					} else {
+						handler.ServeHTTP(w, r)
+					}
+				default:
+					handler.ServeHTTP(w, r)
+				}
+			}))
+			t.Cleanup(remote.Close)
+			store, err := state.Open(filepath.Join(t.TempDir(), "state"), time.Hour)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			cfg := &settings.Settings{
+				Servers: map[string]settings.Server{"shop": {URL: remote.URL}},
+				Tools: map[string]settings.Tool{
+					"shop/refund": {
+						Server:    "shop",
+						Name:      "refund",
+						AgentName: "shop__refund",
+					},
+				},
+			}
+			f := &fixture{store: store}
+			f.gateway, err = New(context.Background(), cfg, store, testKey, slog.New(slog.NewTextHandler(&f.logs, nil)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(f.gateway.Close)
+			f.http = httptest.NewServer(f.gateway)
+			t.Cleanup(f.http.Close)
+			root := f.start(t, "shop/refund")
+			client := f.client(t, root.Token)
+			if _, err := client.ListTools(context.Background(), nil); err != nil {
+				t.Fatal("tool listing failed")
+			}
+			_, err = client.CallTool(context.Background(), &mcp.CallToolParams{Name: "shop__refund", Arguments: map[string]any{"zone": "local"}})
+			if mismatch && err == nil {
+				t.Fatal("header mismatch was not refused")
+			}
+			if !mismatch && err != nil {
+				t.Fatal("ordinary header-bound tool did not work")
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("sent %d calls after a header mismatch, want one", got)
+			}
+			assertLogs(t, f.logs.String(), root.Token)
+		})
+	}
+}

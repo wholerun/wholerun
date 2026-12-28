@@ -1,0 +1,116 @@
+// Package gateway enforces local run credentials before forwarding tool calls.
+package gateway
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"wholerun.dev/internal/settings"
+	"wholerun.dev/internal/state"
+)
+
+const refusal = "tool call refused"
+const callFailure = "tool call failed"
+
+var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
+
+// Gateway serves local run management and scoped tool access.
+type Gateway struct {
+	settings  *settings.Settings
+	store     *state.Store
+	startHash [32]byte
+	log       *slog.Logger
+	servers   map[string]*upstream
+	tools     map[string]*mcp.Tool
+	origin    *http.CrossOriginProtection
+}
+
+// New checks the remote catalog before any listener accepts runs.
+func New(ctx context.Context, cfg *settings.Settings, store *state.Store, startKey string, log *slog.Logger) (*Gateway, error) {
+	invalidCharacter := strings.ContainsFunc(startKey, func(r rune) bool {
+		return unicode.IsControl(r) || unicode.IsSpace(r)
+	})
+	if !utf8.ValidString(startKey) || utf8.RuneCountInString(startKey) < 20 || invalidCharacter {
+		return nil, errors.New("WHOLERUN_START_KEY: requires at least 20 characters without whitespace or controls")
+	}
+	if log == nil {
+		log = quiet
+	}
+	g := &Gateway{
+		settings:  cfg,
+		store:     store,
+		startHash: sha256.Sum256([]byte(startKey)),
+		log:       log,
+		servers:   make(map[string]*upstream),
+		tools:     make(map[string]*mcp.Tool),
+	}
+	success := false
+	defer func() {
+		if !success {
+			g.Close()
+		}
+	}()
+	for name, server := range cfg.Servers {
+		u := newUpstream(server)
+		g.servers[name] = u
+		catalogCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		session, err := u.connect(catalogCtx)
+		if err != nil {
+			cancel()
+			return nil, fmt.Errorf("servers.%s: connection failed", name)
+		}
+		found := make(map[string]*mcp.Tool)
+		for tool, err := range session.Tools(catalogCtx, nil) {
+			if err != nil {
+				session.Close()
+				cancel()
+				return nil, fmt.Errorf("servers.%s: tool listing failed", name)
+			}
+			if tool != nil {
+				found[tool.Name] = tool
+			}
+		}
+		session.Close()
+		cancel()
+		for full, configured := range cfg.Tools {
+			if configured.Server != name {
+				continue
+			}
+			tool := found[configured.Name]
+			if tool == nil {
+				return nil, fmt.Errorf("tools.%s: missing from server", full)
+			}
+			exposed := &mcp.Tool{
+				Name:        configured.AgentName,
+				Description: tool.Description,
+				InputSchema: tool.InputSchema,
+			}
+			if err := addTool(newServer(), exposed,
+				func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					return nil, nil
+				}); err != nil {
+				return nil, fmt.Errorf("tools.%s: invalid input schema", full)
+			}
+			g.tools[full] = exposed
+		}
+	}
+	g.origin = http.NewCrossOriginProtection()
+	success = true
+	return g, nil
+}
+
+func (g *Gateway) Close() {
+	for _, u := range g.servers {
+		u.transport.CloseIdleConnections()
+	}
+}
