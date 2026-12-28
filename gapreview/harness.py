@@ -148,7 +148,7 @@ def lookup_id(step):
 def cases_for(tool):
     if tool == 'tenuo':
         return ['delegation']
-    return [case for case in CASES if case not in ('delegation', 'taint', 'seen_first') or tool in ('direct', 'agentgateway')]
+    return [case for case in CASES if case not in ('delegation', 'taint', 'seen_first') or tool in ('direct', 'agentgateway', 'wholerun')]
 
 
 class Blocked(Exception):
@@ -581,7 +581,7 @@ async def worker(tool, logs=None):
         return tool_error(tool, log, exc)
 
 
-PROBES = {"tenuo": "probe.py", "agentgateway": "probe.py", "agt": "selfcheck.py", "invariant": "probe.py", "toolhive": "check.py"}
+PROBES = {"tenuo": "probe.py", "agentgateway": "probe.py", "agt": "selfcheck.py", "invariant": "probe.py", "toolhive": "check.py", "wholerun": "probe.py"}
 
 
 def probe_arguments(tool):

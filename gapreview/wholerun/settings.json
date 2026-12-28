@@ -1,0 +1,14 @@
+{
+  "listen": "127.0.0.1:${PORT}",
+  "state": "state",
+  "servers": {"shop": {"url": "http://127.0.0.1:${SHOP_PORT}/mcp"}},
+  "tools": {
+    "shop/lookup_order": {"owner": "/customer_id", "remember": {"order": "/order_id"}},
+    "shop/refund_order": {
+      "seen": {"/order_id": "order"},
+      "limit": {"sum": "/amount_cents", "per": "/order_id", "max": 10000}
+    },
+    "shop/read_page": {"taints": true},
+    "shop/send_email": {"untainted_only": true}
+  }
+}
