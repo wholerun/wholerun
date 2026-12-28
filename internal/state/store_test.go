@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -87,14 +88,12 @@ func TestOrder(t *testing.T) {
 	child, _, err := s.Child(token, []string{"read"})
 	must(t, err)
 	check("write", "sync", "send")
-	must(t, s.Reserve(child, "order", 1, 10))
+	must(t, s.Admit(child, Call{Tool: "read", Taint: true, Limit: &Limit{Key: "order", Amount: 1, Max: 10}}))
 	check("write", "sync", "send")
-	must(t, s.Taint(child))
+	must(t, s.Remember(child, []Value{remembered("order", "record"), remembered("order", "second")}))
 	check("write", "sync", "send")
-	must(t, s.Remember(child, "order", "record"))
-	check("write", "sync", "send")
-	must(t, s.Taint(token))
-	must(t, s.Remember(token, "order", "record"))
+	must(t, s.Admit(token, Call{Tool: "read", Taint: true}))
+	must(t, s.Remember(token, []Value{remembered("order", "record")}))
 	check("send")
 	must(t, s.End(child))
 	check("write", "sync", "send")
@@ -112,8 +111,8 @@ func allRefuse(t *testing.T, s *Store, token string) {
 	_, c := s.Lookup(token)
 	_, d := s.Total(token, "key")
 	_, e := s.Tainted(token)
-	_, f := s.Seen(token, "kind", "value")
-	for _, err := range []error{a, b, c, d, e, f, s.End(token), s.Sweep(), s.Reserve(token, "key", 1, 10), s.Taint(token), s.Remember(token, "kind", "value")} {
+	_, f := testSeen(s, token, remembered("kind", "value"))
+	for _, err := range []error{a, b, c, d, e, f, s.End(token), s.Sweep(), s.Admit(token, Call{Tool: "read", Limit: &Limit{Key: "key", Amount: 1, Max: 10}}), s.Admit(token, Call{Tool: "read", Taint: true}), s.Remember(token, []Value{remembered("kind", "value")})} {
 		if err == nil {
 			t.Fatal("poisoned method succeeded")
 		}
@@ -137,9 +136,9 @@ func TestFailures(t *testing.T) {
 				token, info := startTest(t, s)
 				child, _, err := s.Child(token, []string{"read"})
 				must(t, err)
-				must(t, s.Reserve(token, "ack", 7, 100))
-				must(t, s.Remember(token, "ack", "value"))
-				must(t, s.Taint(token))
+				must(t, s.Admit(token, Call{Tool: "read", Limit: &Limit{Key: "ack", Amount: 7, Max: 100}}))
+				must(t, s.Remember(token, []Value{remembered("ack", "value")}))
+				must(t, s.Admit(token, Call{Tool: "read", Taint: true}))
 				real := s.ops
 				boom := errors.New("injected I/O failure")
 				switch point {
@@ -170,7 +169,7 @@ func TestFailures(t *testing.T) {
 				case "child":
 					_, _, err = s.Child(token, []string{"read"})
 				case "reserve":
-					err = s.Reserve(token, "new", 1, 100)
+					err = s.Admit(token, Call{Tool: "read", Limit: &Limit{Key: "new", Amount: 1, Max: 100}})
 				case "taint":
 					// Use another root because the acknowledged root is already tainted.
 					s.ops = real
@@ -190,9 +189,9 @@ func TestFailures(t *testing.T) {
 							return real.write(f, b[:len(b)/2])
 						}
 					}
-					err = s.Taint(fresh)
+					err = s.Admit(fresh, Call{Tool: "read", Taint: true})
 				case "remember":
-					err = s.Remember(token, "new", "value")
+					err = s.Remember(token, []Value{remembered("new", "value")})
 				case "end-child":
 					err = s.End(child)
 				case "end-root":
@@ -212,7 +211,7 @@ func TestFailures(t *testing.T) {
 					if total < 7 {
 						t.Fatal("acknowledged amount lost")
 					}
-					seen, err := reopened.Seen(token, "ack", "value")
+					seen, err := testSeen(reopened, token, remembered("ack", "value"))
 					must(t, err)
 					taint, err := reopened.Tainted(token)
 					must(t, err)
@@ -235,9 +234,9 @@ func TestRestartAndExpiry(t *testing.T) {
 	must(t, err)
 	grand, _, err := s.Child(child, []string{"read"})
 	must(t, err)
-	must(t, s.Reserve(grand, "key", 8, 10))
-	must(t, s.Taint(grand))
-	must(t, s.Remember(grand, "kind", "value"))
+	must(t, s.Admit(grand, Call{Tool: "read", Limit: &Limit{Key: "key", Amount: 8, Max: 10}}))
+	must(t, s.Admit(grand, Call{Tool: "read", Taint: true}))
+	must(t, s.Remember(grand, []Value{remembered("kind", "value")}))
 	must(t, s.End(child))
 	must(t, s.Close())
 	s, err = Open(s.dir, time.Minute)
@@ -255,7 +254,7 @@ func TestRestartAndExpiry(t *testing.T) {
 	}
 	total, err := s.Total(token, "key")
 	must(t, err)
-	seen, err := s.Seen(token, "kind", "value")
+	seen, err := testSeen(s, token, remembered("kind", "value"))
 	must(t, err)
 	taint, err := s.Tainted(token)
 	must(t, err)
@@ -279,7 +278,7 @@ func TestRestartAndExpiry(t *testing.T) {
 	}
 }
 
-func TestParallelReserve(t *testing.T) {
+func TestParallelAdmission(t *testing.T) {
 	t.Parallel()
 	s := openTest(t)
 	token, _ := startTest(t, s)
@@ -299,10 +298,10 @@ func TestParallelReserve(t *testing.T) {
 				if i%2 != 0 {
 					who = b
 				}
-				err := s.Reserve(who, key, 3, 30)
+				err := s.Admit(who, Call{Tool: "read", Limit: &Limit{Key: key, Amount: 3, Max: 30}})
 				if err == nil {
 					successes.Add(1)
-				} else if !errors.Is(err, ErrDenied) {
+				} else if !errors.Is(err, ErrLimit) {
 					t.Error(err)
 				}
 			}()
@@ -327,12 +326,12 @@ func TestRefusedWritesAndTools(t *testing.T) {
 	if !errors.Is(err, ErrDenied) {
 		t.Fatal(err)
 	}
-	for _, err := range []error{s.Reserve(token, "key", 0, 10), s.Reserve(token, "key", 1, 0), s.Reserve(token, "", 1, 10), s.Remember(token, "", "value")} {
+	for _, err := range []error{s.Admit(token, Call{Tool: "read", Limit: &Limit{Key: "key", Amount: 0, Max: 10}}), s.Admit(token, Call{Tool: "read", Limit: &Limit{Key: "key", Amount: 1, Max: 0}}), s.Admit(token, Call{Tool: "read", Limit: &Limit{Key: "", Amount: 1, Max: 10}}), s.Remember(token, []Value{remembered("", "value")})} {
 		if !errors.Is(err, ErrInvalid) {
 			t.Fatal("invalid accepted")
 		}
 	}
-	if err = s.Reserve(token, "key", math.MaxInt64, 1); !errors.Is(err, ErrDenied) {
+	if err = s.Admit(token, Call{Tool: "read", Limit: &Limit{Key: "key", Amount: math.MaxInt64, Max: 1}}); !errors.Is(err, ErrLimit) {
 		t.Fatal(err)
 	}
 	after, err := os.ReadFile(path)
@@ -340,8 +339,8 @@ func TestRefusedWritesAndTools(t *testing.T) {
 	if !bytes.Equal(before, after) {
 		t.Fatal("refusal wrote data")
 	}
-	must(t, s.Reserve(token, "key", math.MaxInt64, math.MaxInt64))
-	if err = s.Reserve(token, "key", 1, math.MaxInt64); !errors.Is(err, ErrDenied) {
+	must(t, s.Admit(token, Call{Tool: "read", Limit: &Limit{Key: "key", Amount: math.MaxInt64, Max: math.MaxInt64}}))
+	if err = s.Admit(token, Call{Tool: "read", Limit: &Limit{Key: "key", Amount: 1, Max: math.MaxInt64}}); !errors.Is(err, ErrLimit) {
 		t.Fatal("overflow")
 	}
 	info.Tools[0] = "modified"
@@ -371,7 +370,7 @@ func TestEndConcurrent(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for {
-				err := s.Reserve(child, "key", 1, 100000)
+				err := s.Admit(child, Call{Tool: "read", Limit: &Limit{Key: "key", Amount: 1, Max: 100000}})
 				if errors.Is(err, ErrNoRun) {
 					return
 				}
@@ -384,7 +383,7 @@ func TestEndConcurrent(t *testing.T) {
 	}
 	must(t, s.End(token))
 	wg.Wait()
-	if err = s.Taint(child); !errors.Is(err, ErrNoRun) {
+	if err = s.Admit(child, Call{Tool: "read", Taint: true}); !errors.Is(err, ErrNoRun) {
 		t.Fatal("operation after end succeeded")
 	}
 }
@@ -408,10 +407,10 @@ func TestIndependentRuns(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		done <- s.Taint(a)
+		done <- s.Admit(a, Call{Tool: "read", Taint: true})
 	}()
 	<-entered
-	must(t, s.Taint(b))
+	must(t, s.Admit(b, Call{Tool: "read", Taint: true}))
 	close(release)
 	must(t, <-done)
 }
@@ -483,10 +482,10 @@ func TestBounds(t *testing.T) {
 	if _, _, err := s.Child(token, []string{"read"}); !errors.Is(err, ErrFull) {
 		t.Fatal("children bound")
 	}
-	if err := s.Reserve(token, strings.Repeat("k", MaxValueBytes+1), 1, 1); !errors.Is(err, ErrInvalid) {
+	if err := s.Admit(token, Call{Tool: "read", Limit: &Limit{Key: strings.Repeat("k", MaxValueBytes+1), Amount: 1, Max: 1}}); !errors.Is(err, ErrInvalid) {
 		t.Fatal("key bound")
 	}
-	if err := s.Remember(token, "kind", strings.Repeat("v", MaxValueBytes+1)); !errors.Is(err, ErrInvalid) {
+	if err := s.Remember(token, []Value{remembered("kind", strings.Repeat("v", MaxValueBytes+1))}); !errors.Is(err, ErrInvalid) {
 		t.Fatal("value bound")
 	}
 	r := s.tokens[hash(token)]
@@ -495,19 +494,19 @@ func TestBounds(t *testing.T) {
 		r.totals[fmt.Sprint(i)] = 1
 	}
 	for i := range MaxSeenValues {
-		r.seen[seenKey{"kind", fmt.Sprint(i)}] = true
+		r.seen[Value{"kind", fmt.Sprint(i)}] = true
 	}
 	r.mu.Unlock()
-	if err := s.Reserve(token, "extra", 1, 2); !errors.Is(err, ErrFull) {
+	if err := s.Admit(token, Call{Tool: "read", Limit: &Limit{Key: "extra", Amount: 1, Max: 2}}); !errors.Is(err, ErrFull) {
 		t.Fatal("keys bound")
 	}
-	if err := s.Remember(token, "extra", "value"); !errors.Is(err, ErrFull) {
+	if err := s.Remember(token, []Value{remembered("extra", "value")}); !errors.Is(err, ErrFull) {
 		t.Fatal("seen bound")
 	}
 	r.mu.Lock()
 	r.size = MaxFileSize - EndHeadroom
 	r.mu.Unlock()
-	if err := s.Taint(token); !errors.Is(err, ErrFull) {
+	if err := s.Admit(token, Call{Tool: "read", Taint: true}); !errors.Is(err, ErrFull) {
 		t.Fatal("file bound")
 	}
 	must(t, s.End(current))
@@ -552,8 +551,8 @@ func TestBoundariesAccepted(t *testing.T) {
 	token, _, err := s.Start(strings.Repeat("p", MaxNameBytes), tools)
 	must(t, err)
 	key := strings.Repeat("k", MaxValueBytes)
-	must(t, s.Reserve(token, key, 1, 1))
-	must(t, s.Remember(token, strings.Repeat("k", MaxValueBytes), strings.Repeat("v", MaxValueBytes)))
+	must(t, s.Admit(token, Call{Tool: tools[0], Limit: &Limit{Key: key, Amount: 1, Max: 1}}))
+	must(t, s.Remember(token, []Value{remembered(strings.Repeat("k", MaxValueBytes), strings.Repeat("v", MaxValueBytes-2))}))
 	must(t, s.Close())
 	s, err = Open(s.dir, time.Hour)
 	must(t, err)
@@ -640,7 +639,7 @@ func TestPoisonWhileWaitingForRun(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		close(started)
-		done <- s.Taint(token)
+		done <- s.Admit(token, Call{Tool: "read", Taint: true})
 	}()
 	<-started
 	s.fail(errors.New("injected failure"))
@@ -691,14 +690,14 @@ func TestOversizedInputs(t *testing.T) {
 	long := strings.Repeat("x", MaxValueBytes+1)
 	for _, check := range []func() error{
 		func() error {
-			return s.Remember(token, long, "value")
+			return s.Remember(token, []Value{remembered(long, "value")})
 		},
 		func() error {
-			_, err := s.Seen(token, long, "value")
+			_, err := testSeen(s, token, remembered(long, "value"))
 			return err
 		},
 		func() error {
-			_, err := s.Seen(token, "kind", long)
+			_, err := testSeen(s, token, remembered("kind", long))
 			return err
 		},
 		func() error {
@@ -725,4 +724,16 @@ func TestOversizedInputs(t *testing.T) {
 	if s.Err() != nil {
 		t.Error("invalid input poisoned store")
 	}
+}
+
+func remembered(kind, text string) Value {
+	return Value{Kind: kind, JSON: strconv.Quote(text)}
+}
+
+func testSeen(s *Store, token string, v Value) (bool, error) {
+	err := s.Admit(token, Call{Tool: "read", Seen: []Value{v}})
+	if errors.Is(err, ErrNotSeen) {
+		return false, nil
+	}
+	return err == nil, err
 }

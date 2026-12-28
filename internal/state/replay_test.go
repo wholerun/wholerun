@@ -23,9 +23,9 @@ func history(t *testing.T) (string, []byte, []entry) {
 	t.Helper()
 	s := openTest(t)
 	token, info := startTest(t, s)
-	must(t, s.Reserve(token, "key", 2, 10))
-	must(t, s.Taint(token))
-	must(t, s.Remember(token, "kind", "value"))
+	must(t, s.Admit(token, Call{Tool: "read", Limit: &Limit{Key: "key", Amount: 2, Max: 10}}))
+	must(t, s.Admit(token, Call{Tool: "read", Taint: true}))
+	must(t, s.Remember(token, []Value{remembered("kind", "value")}))
 	must(t, s.Close())
 	b, err := os.ReadFile(filepath.Join(s.dir, info.ID+".run"))
 	must(t, err)
@@ -96,7 +96,7 @@ func TestEveryCutAndFlip(t *testing.T) {
 			continue
 		}
 		r := s.roots[name[:len(name)-4]]
-		if r == nil || r.totals["key"] != 2 || !r.taint || !r.seen[seenKey{"kind", "value"}] {
+		if r == nil || r.totals["key"] != 2 || !r.taint || !r.seen[remembered("kind", "value")] {
 			s.Close()
 			t.Fatalf("corruption lost committed history at byte %d", i)
 		}
@@ -159,7 +159,7 @@ func TestDamage(t *testing.T) {
 		"overflow": func() []byte {
 			x := append([]entry(nil), es[:2]...)
 			x[1].Amount = math.MaxInt64
-			x = append(x, entry{Seq: 3, Type: "reserve", Key: "key", Amount: 1})
+			x = append(x, entry{Seq: 3, Type: "admit", Key: "key", Amount: 1})
 			return encoded(t, x)
 		},
 		"parent": func() []byte {
@@ -188,7 +188,7 @@ func TestDamage(t *testing.T) {
 			return encoded(t, []entry{es[0], x})
 		},
 		"duplicate-taint": func() []byte {
-			return encoded(t, append(append([]entry(nil), es...), entry{Seq: 5, Type: "taint"}))
+			return encoded(t, append(append([]entry(nil), es...), entry{Seq: 5, Type: "admit", Taint: true}))
 		},
 		"duplicate-seen": func() []byte {
 			x := es[3]
@@ -256,9 +256,9 @@ func FuzzReplay(f *testing.F) {
 	for _, e := range []entry{
 		root,
 		{Seq: 2, Type: "child", ID: "AAAAAAAAAAAAAAAAAAAAAAAAAA", Parent: root.ID, Tools: []string{"read"}, Hash: hash("child")},
-		{Seq: 3, Type: "reserve", Key: "key", Amount: 7},
-		{Seq: 4, Type: "taint"},
-		{Seq: 5, Type: "seen", Kind: "kind", Value: "value"},
+		{Seq: 3, Type: "admit", Key: "key", Amount: 7, Taint: true},
+		{Seq: 4, Type: "admit", Key: "key", Amount: 1},
+		{Seq: 5, Type: "seen", Values: []Value{remembered("kind", "value"), {Kind: "kind", JSON: "1001"}, {Kind: "kind", JSON: `{"id":1001}`}}},
 		{Seq: 6, Type: "end", ID: "AAAAAAAAAAAAAAAAAAAAAAAAAA"},
 	} {
 		line, err := strictjson.Encode(e)
@@ -274,6 +274,15 @@ func FuzzReplay(f *testing.F) {
 			f.Add(bytes.Clone(history), selector)
 		}
 	}
+	taint, err := strictjson.Encode(entry{Seq: 2, Type: "admit", Taint: true})
+	if err != nil {
+		f.Fatal("cannot encode taint seed")
+	}
+	start, err := strictjson.Encode(root)
+	if err != nil {
+		f.Fatal("cannot encode run seed")
+	}
+	f.Add(append(append(start, '\n'), taint...), uint8(0))
 	f.Add([]byte("invalid"), uint8(0))
 	f.Fuzz(func(t *testing.T, lines []byte, selector uint8) {
 		if len(lines) > MaxFileSize {
@@ -307,6 +316,11 @@ func FuzzReplay(f *testing.F) {
 		for _, total := range r.totals {
 			if total <= 0 {
 				t.Fatal("nonpositive total")
+			}
+		}
+		for v := range r.seen {
+			if validateValue(v) != nil {
+				t.Fatal("invalid remembered JSON")
 			}
 		}
 		for _, n := range r.nodes {
@@ -358,7 +372,7 @@ func snapshot(t *testing.T, r *run) []byte {
 		}
 	}
 	for k := range r.seen {
-		x.Seen[k.kind] = append(x.Seen[k.kind], k.value)
+		x.Seen[k.Kind] = append(x.Seen[k.Kind], k.JSON)
 	}
 	for _, values := range x.Seen {
 		sort.Strings(values)
@@ -416,25 +430,25 @@ func TestReplayBounds(t *testing.T) {
 		"keys": func() []entry {
 			x := []entry{base}
 			for i := 0; i <= MaxLimitKeys; i++ {
-				x = append(x, entry{Seq: uint64(i + 2), Type: "reserve", Key: fmt.Sprint(i), Amount: 1})
+				x = append(x, entry{Seq: uint64(i + 2), Type: "admit", Key: fmt.Sprint(i), Amount: 1})
 			}
 			return x
 		},
 		"seen": func() []entry {
 			x := []entry{base}
 			for i := 0; i <= MaxSeenValues; i++ {
-				x = append(x, entry{Seq: uint64(i + 2), Type: "seen", Kind: "kind", Value: fmt.Sprint(i)})
+				x = append(x, entry{Seq: uint64(i + 2), Type: "seen", Values: []Value{remembered("kind", fmt.Sprint(i))}})
 			}
 			return x
 		},
 		"key-size": func() []entry {
-			return []entry{base, {Seq: 2, Type: "reserve", Key: strings.Repeat("k", MaxValueBytes+1), Amount: 1}}
+			return []entry{base, {Seq: 2, Type: "admit", Key: strings.Repeat("k", MaxValueBytes+1), Amount: 1}}
 		},
 		"kind-size": func() []entry {
-			return []entry{base, {Seq: 2, Type: "seen", Kind: strings.Repeat("k", MaxValueBytes+1), Value: "value"}}
+			return []entry{base, {Seq: 2, Type: "seen", Values: []Value{remembered(strings.Repeat("k", MaxValueBytes+1), "value")}}}
 		},
 		"value-size": func() []entry {
-			return []entry{base, {Seq: 2, Type: "seen", Kind: "kind", Value: strings.Repeat("v", MaxValueBytes+1)}}
+			return []entry{base, {Seq: 2, Type: "seen", Values: []Value{remembered("kind", strings.Repeat("v", MaxValueBytes+1))}}}
 		},
 		"unsorted": func() []entry {
 			x := base
@@ -475,7 +489,7 @@ func TestEndHeadroom(t *testing.T) {
 	must(t, s.Close())
 	prefix, err := os.ReadFile(path)
 	must(t, err)
-	e := entry{Seq: 3, Type: "reserve", Key: "key", Amount: 1}
+	e := entry{Seq: 3, Type: "admit", Key: "key", Amount: 1}
 	b, err := strictjson.Encode(e)
 	must(t, err)
 	padding := MaxFileSize - EndHeadroom - len(prefix) - 10 - len(b)
@@ -485,7 +499,7 @@ func TestEndHeadroom(t *testing.T) {
 	s, err = Open(s.dir, time.Hour)
 	must(t, err)
 	defer s.Close()
-	if err = s.Taint(token); !errors.Is(err, ErrFull) {
+	if err = s.Admit(token, Call{Tool: "read", Taint: true}); !errors.Is(err, ErrFull) {
 		t.Fatal("file capacity not enforced")
 	}
 	must(t, s.End(child))
@@ -534,8 +548,8 @@ func TestInvalidWholeTail(t *testing.T) {
 	name, _, es := history(t)
 	for _, last := range []entry{
 		{Seq: 2, Type: "unknown"},
-		{Seq: 9, Type: "taint"},
-		{Seq: 2, Type: "reserve", Key: "key", Amount: -1},
+		{Seq: 9, Type: "admit", Taint: true},
+		{Seq: 2, Type: "admit", Key: "key", Amount: -1},
 		{Seq: 2, Type: "child", ID: rand.Text(), Parent: rand.Text(), Tools: []string{"read"}, Hash: hash("child")},
 	} {
 		data := encoded(t, []entry{es[0], last})
@@ -550,6 +564,79 @@ func TestInvalidWholeTail(t *testing.T) {
 			if !bytes.Equal(after, tail) {
 				t.Fatal("a damaged file was changed")
 			}
+		}
+	}
+}
+
+func TestAdmissionAndBatchDamage(t *testing.T) {
+	t.Parallel()
+	name, _, es := history(t)
+	for label, body := range map[string]string{
+		"empty-admit":           `{"seq":2,"type":"admit"}`,
+		"false-taint":           `{"seq":2,"type":"admit","taint":false}`,
+		"false-taint-limit":     `{"seq":2,"type":"admit","taint":false,"key":"key","amount":1}`,
+		"null-taint":            `{"seq":2,"type":"admit","taint":null,"key":"key","amount":1}`,
+		"missing-key":           `{"seq":2,"type":"admit","taint":true,"amount":1}`,
+		"missing-amount":        `{"seq":2,"type":"admit","taint":true,"key":"key"}`,
+		"empty-zero-limit":      `{"seq":2,"type":"admit","taint":true,"key":"","amount":0}`,
+		"empty-key":             `{"seq":2,"type":"admit","taint":true,"key":"","amount":1}`,
+		"null-key":              `{"seq":2,"type":"admit","taint":true,"key":null,"amount":1}`,
+		"null-amount":           `{"seq":2,"type":"admit","taint":true,"key":"key","amount":null}`,
+		"zero-amount":           `{"seq":2,"type":"admit","taint":true,"key":"key","amount":0}`,
+		"negative-amount":       `{"seq":2,"type":"admit","taint":true,"key":"key","amount":-1}`,
+		"extra-field":           `{"seq":2,"type":"admit","taint":true,"key":"key","amount":1,"values":[]}`,
+		"old-reserve":           `{"seq":2,"type":"reserve","key":"key","amount":1}`,
+		"old-taint":             `{"seq":2,"type":"taint"}`,
+		"old-seen":              `{"seq":2,"type":"seen","kind":"kind","value":"value"}`,
+		"empty-seen":            `{"seq":2,"type":"seen","values":[]}`,
+		"null-seen":             `{"seq":2,"type":"seen","values":null}`,
+		"missing-kind":          `{"seq":2,"type":"seen","values":[{"json":"1"}]}`,
+		"missing-json":          `{"seq":2,"type":"seen","values":[{"kind":"kind"}]}`,
+		"null-value":            `{"seq":2,"type":"seen","values":[null]}`,
+		"null-kind":             `{"seq":2,"type":"seen","values":[{"kind":null,"json":"1"}]}`,
+		"null-json":             `{"seq":2,"type":"seen","values":[{"kind":"kind","json":null}]}`,
+		"folded-kind":           `{"seq":2,"type":"seen","values":[{"Kind":"kind","json":"1"}]}`,
+		"folded-json":           `{"seq":2,"type":"seen","values":[{"kind":"kind","JSON":"1"}]}`,
+		"extra-value-field":     `{"seq":2,"type":"seen","values":[{"kind":"kind","json":"1","extra":true}]}`,
+		"invalid-json":          `{"seq":2,"type":"seen","values":[{"kind":"kind","json":"invalid"}]}`,
+		"duplicate-json-key":    `{"seq":2,"type":"seen","values":[{"kind":"kind","json":"{\"id\":1,\"id\":2}"}]}`,
+		"duplicate-batch-value": `{"seq":2,"type":"seen","values":[{"kind":"kind","json":"1"},{"kind":"kind","json":"1"}]}`,
+		"invalid-last-value":    `{"seq":2,"type":"seen","values":[{"kind":"kind","json":"1"},{"kind":"kind","json":"invalid"}]}`,
+	} {
+		t.Run(label, func(t *testing.T) {
+			t.Parallel()
+			data := append(encoded(t, es[:1]), []byte(fmt.Sprintf("%08x %s\n", checksum([]byte(body)), body))...)
+			dir := install(t, name, data)
+			if s, err := Open(dir, time.Hour); err == nil {
+				s.Close()
+				t.Fatal("damaged transition accepted")
+			}
+			after, err := os.ReadFile(filepath.Join(dir, name))
+			must(t, err)
+			if !bytes.Equal(data, after) {
+				t.Fatal("damaged file changed")
+			}
+		})
+	}
+}
+
+func TestInvalidTransitionsLeaveMemoryAlone(t *testing.T) {
+	t.Parallel()
+	_, _, es := history(t)
+	for _, e := range []entry{
+		{Seq: 2, Type: "admit", Taint: true, Key: "key", Amount: -1},
+		{Seq: 2, Type: "admit", Taint: true, Key: "key"},
+		{Seq: 2, Type: "seen", Values: []Value{{Kind: "kind", JSON: "1"}, {Kind: "kind", JSON: "invalid"}}},
+		{Seq: 2, Type: "seen", Values: []Value{{Kind: "kind", JSON: "1"}, {Kind: "kind", JSON: "1"}}},
+	} {
+		r := newRun()
+		must(t, r.apply(es[0]))
+		before := snapshot(t, r)
+		if r.apply(e) == nil {
+			t.Fatal("invalid transition accepted")
+		}
+		if !bytes.Equal(before, snapshot(t, r)) {
+			t.Fatal("invalid transition changed memory")
 		}
 	}
 }

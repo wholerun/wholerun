@@ -33,6 +33,7 @@ type Tool struct {
 	Server    string
 	Name      string
 	AgentName string
+	Rule      Rule
 }
 
 // Settings contains validated startup configuration.
@@ -47,7 +48,7 @@ type Settings struct {
 var serverName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 var toolName = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
-// Load refuses rules that are not enforced yet, rather than weakening a policy.
+// Load validates the entire policy before startup.
 func Load(path string) (*Settings, error) {
 	raw, err := read(path)
 	if err != nil {
@@ -90,7 +91,12 @@ func read(path string) (*rawSettings, error) {
 	}
 	var raw rawSettings
 	var fields map[string]json.RawMessage
-	if err := strictjson.Into(data, &fields); err != nil {
+	decoded, err := strictjson.Decode(data)
+	object, ok := decoded.(map[string]any)
+	if err != nil || !ok {
+		return nil, errors.New("settings: invalid fields or JSON")
+	}
+	if err := json.Unmarshal(data, &fields); err != nil {
 		return nil, errors.New("settings: invalid fields or JSON")
 	}
 	for field, value := range fields {
@@ -109,7 +115,16 @@ func read(path string) (*rawSettings, error) {
 		default:
 			return nil, fmt.Errorf("settings.%s: unknown field", field)
 		}
-		if strictjson.Into(value, target) != nil {
+		if object[field] == nil {
+			return nil, fmt.Errorf("%s: invalid fields or JSON", field)
+		}
+		// Dynamic tool, pointer and kind keys are case-sensitive, unlike schema fields.
+		if field == "servers" || field == "tools" {
+			err = json.Unmarshal(value, target)
+		} else {
+			err = strictjson.Into(value, target)
+		}
+		if err != nil {
 			return nil, fmt.Errorf("%s: invalid fields or JSON", field)
 		}
 	}
@@ -208,15 +223,24 @@ func (s *Settings) tools(tools map[string]map[string]json.RawMessage) error {
 			return fmt.Errorf("tools.%s: exposed name is too long or collides", name)
 		}
 		aliases[alias] = true
-		for rule := range rules {
-			switch rule {
-			case "owner", "remember", "seen", "limit", "taints", "untainted_only":
-				return fmt.Errorf("tools.%s.%s: this version does not enforce it yet", name, rule)
-			default:
-				return fmt.Errorf("tools.%s: unknown rule %s", name, rule)
+		rule, err := parseRule(name, rules)
+		if err != nil {
+			return err
+		}
+		s.Tools[name] = Tool{Server: server, Name: tool, AgentName: alias, Rule: rule}
+	}
+	remembered := make(map[string]bool)
+	for _, tool := range s.Tools {
+		for kind := range tool.Rule.Remember {
+			remembered[kind] = true
+		}
+	}
+	for name, tool := range s.Tools {
+		for _, seen := range tool.Rule.Seen {
+			if !remembered[seen.Kind] {
+				return fmt.Errorf("tools.%s.seen: kind is not remembered by any tool", name)
 			}
 		}
-		s.Tools[name] = Tool{Server: server, Name: tool, AgentName: alias}
 	}
 	return nil
 }

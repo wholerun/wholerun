@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"wholerun.dev/internal/rules"
 	"wholerun.dev/internal/settings"
+	"wholerun.dev/internal/state"
 	"wholerun.dev/internal/strictjson"
 )
 
@@ -45,7 +47,7 @@ func newUpstream(server settings.Server) *upstream {
 	}
 }
 
-func (u *upstream) connect(ctx context.Context) (*mcp.ClientSession, error) {
+func (u *upstream) connect(ctx context.Context, wire *wireResult) (*mcp.ClientSession, error) {
 	client := mcp.NewClient(&mcp.Implementation{Name: "wholerun", Version: "1"}, &mcp.ClientOptions{Logger: quiet})
 	// R13a: stop SDK header-mismatch recovery before it can send a second call.
 	var sent atomic.Bool
@@ -57,104 +59,214 @@ func (u *upstream) connect(ctx context.Context) (*mcp.ClientSession, error) {
 			return next(ctx, method, req)
 		}
 	})
+	httpClient := *u.client
+	httpClient.Transport = remoteTransport{base: u.transport, token: u.config.Token, wire: wire}
 	return client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:             u.config.URL,
-		HTTPClient:           u.client,
+		HTTPClient:           &httpClient,
 		MaxRetries:           -1,
 		DisableStandaloneSSE: true,
 		MaxEventSize:         16 << 20,
 	}, nil)
 }
 
-func (g *Gateway) call(ctx context.Context, token, full string, args json.RawMessage) (*mcp.CallToolResult, error) {
-	if g.store.Err() != nil {
-		return nil, errors.New(callFailure)
+func toolError(text string) (*mcp.CallToolResult, error) {
+	return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: text}}}, nil
+}
+
+func stateRefusal(err error) string {
+	switch {
+	case errors.Is(err, state.ErrNotSeen):
+		return "Refused: this run has not been shown that value."
+	case errors.Is(err, state.ErrTainted):
+		return "Refused: this run has read untrusted content."
+	case errors.Is(err, state.ErrLimit):
+		return "Refused: the limit for this run would be exceeded."
+	case errors.Is(err, state.ErrFull):
+		return "Refused: this run's storage is full."
+	case errors.Is(err, state.ErrNoRun), errors.Is(err, state.ErrDenied):
+		return refusal
+	default:
+		return "Refused: this run's storage is unavailable."
 	}
-	info, err := g.store.Lookup(token)
-	if err != nil {
-		return nil, errors.New(refusal)
+}
+
+func stateValues(values []rules.Value) []state.Value {
+	out := make([]state.Value, len(values))
+	for i, value := range values {
+		out[i] = state.Value{Kind: value.Kind, JSON: value.JSON}
 	}
+	return out
+}
+
+func prepareArguments(full string, configured settings.Tool, args json.RawMessage) ([]byte, state.Call, error) {
 	if len(args) == 0 {
 		args = json.RawMessage(`{}`)
 	}
 	value, err := strictjson.Decode(args)
 	if _, ok := value.(map[string]any); err != nil || !ok {
-		return nil, errors.New(refusal)
+		return nil, state.Call{}, errors.New(argumentsRefusal)
+	}
+	admission, err := rules.Arguments(full, configured.Rule, value)
+	if err != nil {
+		return nil, state.Call{}, err
 	}
 	encoded, err := strictjson.Encode(value)
-	if err != nil {
-		return nil, errors.New(refusal)
+	call := state.Call{Tool: full, Seen: stateValues(admission.Seen), Taint: configured.Rule.Taints, Untainted: configured.Rule.UntaintedOnly}
+	if configured.Rule.Limit != nil {
+		call.Limit = &state.Limit{Key: admission.LimitKey, Amount: admission.Amount, Max: configured.Rule.Limit.Max}
 	}
+	return encoded, call, err
+}
+
+func (g *Gateway) call(ctx context.Context, token, full string, info state.Info, args json.RawMessage) (*mcp.CallToolResult, error) {
 	configured := g.settings.Tools[full]
-	u := g.servers[configured.Server]
+	encoded, admission, err := prepareArguments(full, configured, args)
+	if err != nil {
+		return g.callRefusal(configured, info.ID, "arguments", err)
+	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	connectCtx, connectCancel := context.WithTimeout(ctx, 10*time.Second)
-	session, err := u.connect(connectCtx)
+	var wire wireResult
+	session, err := g.servers[configured.Server].connect(connectCtx, &wire)
 	connectCancel()
 	if err != nil {
-		g.log.Warn("tool call failed", "server", configured.Server, "tool", configured.Name, "run_id", info.ID, "category", "connect")
-		return nil, errors.New(callFailure)
+		return g.callRefusal(configured, info.ID, "connect", err)
 	}
-	// R8b, R13a: costs extra round trips; a tool that needs a session across calls will not work.
+	// R8b, R13a: a fresh session and catalog avoid header recovery retrying a sent call.
 	defer session.Close()
-	// Prime this session's schema cache so protocol headers work without a retry.
 	for _, err := range session.Tools(ctx, nil) {
 		if err != nil {
-			g.log.Warn("tool call failed", "server", configured.Server, "tool", configured.Name, "run_id", info.ID, "category", "catalog")
-			return nil, errors.New(callFailure)
+			return g.callRefusal(configured, info.ID, "catalog", err)
 		}
 	}
-	if g.store.Err() != nil {
-		return nil, errors.New(callFailure)
-	}
-	if _, err := g.store.Lookup(token); err != nil {
-		return nil, errors.New(refusal)
+	// R5, R12, R14: the entire admission is durable before the only send.
+	if err := g.store.Admit(token, admission); err != nil {
+		return g.callRefusal(configured, info.ID, stateCategory(err), err)
 	}
 	result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: configured.Name, Arguments: json.RawMessage(encoded)})
 	if err != nil {
-		g.log.Warn("tool call failed", "server", configured.Server, "tool", configured.Name, "run_id", info.ID, "category", "transport")
-		return nil, errors.New(callFailure)
+		return g.callRefusal(configured, info.ID, responseCategory(err), err)
 	}
-	if g.store.Err() != nil {
-		return nil, errors.New(callFailure)
+	remembered, err := checkResult(configured.Rule, info.Principal, result, &wire)
+	if err != nil {
+		// Result errors contain only fixed categories, never result values.
+		return g.callRefusal(configured, info.ID, err.Error(), err)
 	}
-	if _, err := g.store.Lookup(token); err != nil {
-		return nil, errors.New(refusal)
+	// R14: even an empty set proves the run still lives before anything is released.
+	if err := g.store.Remember(token, stateValues(remembered)); err != nil {
+		return g.callRefusal(configured, info.ID, "remember", err)
 	}
-	stripContentMeta(result.Content)
 	return &mcp.CallToolResult{Content: result.Content, StructuredContent: result.StructuredContent, IsError: result.IsError}, nil
 }
 
-// Protocol metadata is not part of the tool result being forwarded.
-func stripContentMeta(content []mcp.Content) {
-	for _, part := range content {
-		switch c := part.(type) {
-		case *mcp.TextContent:
-			c.Meta = nil
-		case *mcp.ImageContent:
-			c.Meta = nil
-		case *mcp.AudioContent:
-			c.Meta = nil
-		case *mcp.ResourceLink:
-			c.Meta = nil
-		case *mcp.EmbeddedResource:
-			c.Meta = nil
-			if c.Resource != nil {
-				c.Resource.Meta = nil
-			}
+func checkResult(rule settings.Rule, principal string, result *mcp.CallToolResult, wire *wireResult) ([]rules.Value, error) {
+	structured, present, valid := wire.structured()
+	if !valid {
+		return nil, errors.New("unreadable")
+	}
+	result.StructuredContent = nil
+	if present {
+		raw, err := strictjson.Encode(structured)
+		if err != nil {
+			return nil, errors.New("unreadable")
+		}
+		result.StructuredContent = json.RawMessage(raw)
+	}
+	if result.IsError {
+		if rule.Owner != nil {
+			return nil, errors.New("tool_error")
+		}
+		return nil, nil
+	}
+	copies := rules.Copies{Structured: structured, HasStructured: present}
+	for _, part := range result.Content {
+		text, ok := part.(*mcp.TextContent)
+		block := rules.Block{IsText: ok}
+		if ok {
+			block.Text = text.Text
+		}
+		copies.Content = append(copies.Content, block)
+	}
+	checked, err := rules.Result(rule, principal, copies)
+	if err != nil {
+		return nil, err
+	}
+	if rule.Owner != nil {
+		result.Content = nil
+		for _, block := range checked.Copies.Content {
+			result.Content = append(result.Content, &mcp.TextContent{Text: block.Text})
+		}
+		result.StructuredContent = checked.Copies.Structured
+	}
+	return checked.Remembered, nil
+}
+
+func stateCategory(err error) string {
+	switch {
+	case errors.Is(err, state.ErrNoRun), errors.Is(err, state.ErrDenied):
+		return "tool"
+	case errors.Is(err, state.ErrNotSeen):
+		return "seen"
+	case errors.Is(err, state.ErrTainted):
+		return "tainted"
+	case errors.Is(err, state.ErrLimit):
+		return "limit"
+	case errors.Is(err, state.ErrFull):
+		return "full"
+	default:
+		return "storage"
+	}
+}
+
+func responseCategory(err error) string {
+	switch {
+	case errors.Is(err, errResponseTooLarge):
+		return "too_large"
+	case errors.Is(err, errToolResponse):
+		return "rpc_error"
+	case errors.Is(err, errUnmatchedResponse):
+		return "unmatched"
+	case errors.Is(err, errUnreadableResponse):
+		return "unreadable"
+	default:
+		return "transport"
+	}
+}
+
+func (g *Gateway) callRefusal(tool settings.Tool, runID, category string, err error) (*mcp.CallToolResult, error) {
+	g.diagnostic(tool, runID, category)
+	text := callFailure
+	switch category {
+	case "arguments":
+		text = argumentsRefusal
+	case "tool", "seen", "tainted", "limit", "full", "storage":
+		text = stateRefusal(err)
+	default:
+		if tool.Rule.Owner != nil {
+			text = ownerRefusal
+		} else if category == "remember" {
+			text = stateRefusal(err)
 		}
 	}
+	return toolError(text)
+}
+
+func (g *Gateway) diagnostic(tool settings.Tool, runID, category string) {
+	g.log.Warn("tool decision", "server", tool.Server, "tool", tool.Name, "run_id", runID, "category", category)
 }
 
 // remoteTransport bounds each response and adds credentials only to the configured origin.
 type remoteTransport struct {
 	base  http.RoundTripper
 	token string
+	wire  *wireResult
 }
 
 func (t remoteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
+	id := callID(r)
 	if t.token != "" {
 		r.Header.Set("Authorization", "Bearer "+t.token)
 	}
@@ -166,9 +278,19 @@ func (t remoteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	if response.ContentLength > 16<<20 {
 		response.Body.Close()
-		return nil, errors.New("response too large")
+		return nil, errResponseTooLarge
 	}
 	response.Body = &boundedBody{ReadCloser: response.Body, remaining: 16 << 20}
+	if t.wire != nil && id != "" {
+		if response.StatusCode != http.StatusOK {
+			response.Body.Close()
+			return nil, errors.New(callFailure)
+		}
+		if err := t.wire.capture(response, id); err != nil {
+			response.Body.Close()
+			return nil, err
+		}
+	}
 	return response, nil
 }
 
@@ -183,7 +305,7 @@ func (b *boundedBody) Read(p []byte) (int, error) {
 		var one [1]byte
 		n, err := b.ReadCloser.Read(one[:])
 		if n > 0 {
-			return 0, errors.New("response too large")
+			return 0, errResponseTooLarge
 		}
 		return 0, err
 	}

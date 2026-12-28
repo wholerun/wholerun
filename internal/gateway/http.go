@@ -208,32 +208,14 @@ func (g *Gateway) mcp(w http.ResponseWriter, r *http.Request, token string, info
 		}
 		value, err := strictjson.Decode(b)
 		if _, object := value.(map[string]any); err != nil || !object {
+			// An ambiguous body has no trusted tool name (R8b, R18).
+			g.log.Warn("tool decision", "run_id", info.ID, "category", "arguments")
 			fail(w, http.StatusBadRequest)
 			return
 		}
 		r.Body = io.NopCloser(bytes.NewReader(b))
 	}
 	server := newServer()
-	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
-		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-			if method == "tools/call" {
-				call := req.(*mcp.CallToolRequest)
-				allowed := false
-				if call.Params != nil {
-					for _, full := range info.Tools {
-						if tool := g.tools[full]; tool != nil && tool.Name == call.Params.Name {
-							allowed = true
-							break
-						}
-					}
-				}
-				if !allowed {
-					return nil, errors.New(refusal)
-				}
-			}
-			return next(ctx, method, req)
-		}
-	})
 	names := slices.Clone(info.Tools)
 	slices.Sort(names)
 	for _, full := range names {
@@ -242,12 +224,32 @@ func (g *Gateway) mcp(w http.ResponseWriter, r *http.Request, token string, info
 			continue
 		}
 		if err := addTool(server, tool, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			return g.call(ctx, token, full, req.Params.Arguments)
+			return g.call(ctx, token, full, info, req.Params.Arguments)
 		}); err != nil {
 			fail(w, http.StatusServiceUnavailable)
 			return
 		}
 	}
+	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if method == "tools/call" {
+				call := req.(*mcp.CallToolRequest)
+				for full, tool := range g.tools {
+					if call.Params != nil && tool.Name == call.Params.Name {
+						if slices.Contains(info.Tools, full) {
+							return next(ctx, method, req)
+						}
+						g.diagnostic(g.settings.Tools[full], info.ID, "tool")
+						return toolError(refusal)
+					}
+				}
+				// The caller controls unknown names, so omit them from diagnostics (R18).
+				g.log.Warn("tool decision", "run_id", info.ID, "category", "tool")
+				return toolError(refusal)
+			}
+			return next(ctx, method, req)
+		}
+	})
 	handler := mcp.NewStreamableHTTPHandler(
 		func(*http.Request) *mcp.Server { return server },
 		&mcp.StreamableHTTPOptions{

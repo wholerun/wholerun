@@ -2,7 +2,6 @@ package settings
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -91,24 +90,12 @@ func TestBadSettings(t *testing.T) {
 	} {
 		cases[u] = strings.Replace(validSettings, "http://127.0.0.1:9000/mcp", u, 1)
 	}
-	for _, rule := range []string{"owner", "remember", "seen", "limit", "taints", "untainted_only"} {
-		for _, value := range []string{"false", "null", "{}", "true"} {
-			cases[rule+value] = strings.Replace(validSettings, `"shop/refund":{}`, fmt.Sprintf(`"shop/refund":{%q:%s}`, rule, value), 1)
-		}
-	}
 	for name, data := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			_, err := loadText(t, data)
 			if err == nil {
 				t.Fatal("accepted invalid settings")
-			}
-			for _, rule := range []string{"owner", "remember", "seen", "limit", "taints", "untainted_only"} {
-				if strings.HasPrefix(name, rule) &&
-					(!strings.Contains(err.Error(), "shop/refund."+rule) ||
-						!strings.Contains(err.Error(), "this version does not enforce it yet")) {
-					t.Fatal("unsupported rule error did not name tool, rule, and enforcement gap")
-				}
 			}
 		})
 	}

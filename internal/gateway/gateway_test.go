@@ -72,6 +72,16 @@ func newFixture(
 	hook func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error),
 ) *fixture {
 	t.Helper()
+	return newPolicyFixture(t, lifetime, hook, nil)
+}
+
+func newPolicyFixture(t *testing.T, lifetime time.Duration, hook func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error), policy map[string]settings.Rule) *fixture {
+	t.Helper()
+	return newShopFixture(t, lifetime, hook, policy, true)
+}
+
+func newShopFixture(t *testing.T, lifetime time.Duration, hook func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error), policy map[string]settings.Rule, jsonResponse bool) *fixture {
+	t.Helper()
 	f := &fixture{hook: hook}
 	server := mcp.NewServer(
 		&mcp.Implementation{Name: "test-server", Version: "1"},
@@ -81,7 +91,7 @@ func newFixture(
 			SupportedProtocolVersions: []string{"2025-11-25"},
 		},
 	)
-	for _, name := range []string{"refund", "lookup", "hidden"} {
+	for _, name := range []string{"refund", "lookup", "hidden", "read_page", "send_email"} {
 		server.AddTool(&mcp.Tool{
 			Name:         name,
 			Description:  "description for " + name,
@@ -110,7 +120,7 @@ func newFixture(
 	}
 	handler := mcp.NewStreamableHTTPHandler(
 		func(*http.Request) *mcp.Server { return server },
-		&mcp.StreamableHTTPOptions{JSONResponse: true, Logger: quiet},
+		&mcp.StreamableHTTPOptions{JSONResponse: jsonResponse, Logger: quiet},
 	)
 	f.destination = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.redirects.Add(1)
@@ -131,7 +141,8 @@ func newFixture(
 			b, _ := io.ReadAll(r.Body)
 			r.Body = io.NopCloser(bytes.NewReader(b))
 			var envelope struct {
-				Method string `json:"method"`
+				Method string          `json:"method"`
+				ID     json.RawMessage `json:"id"`
 			}
 			_ = json.Unmarshal(b, &envelope)
 			if envelope.Method == "tools/call" && f.fault.Load() != 0 {
@@ -150,6 +161,16 @@ func newFixture(
 					http.Redirect(w, r, f.destination.URL, http.StatusTemporaryRedirect)
 				case 4:
 					http.Redirect(w, r, "/redirected", http.StatusTemporaryRedirect)
+				case 5:
+					writeJSON(w, 200, map[string]any{"jsonrpc": "2.0", "id": envelope.ID, "error": map[string]any{"code": -32603, "message": secretArgument}})
+				case 6:
+					w.Header().Set("Content-Type", "application/json")
+					io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(envelope.ID)+`,"result":{`)
+				case 7:
+					w.Header().Set("Content-Length", fmt.Sprint((16<<20)+1))
+					w.WriteHeader(200)
+				case 8:
+					writeJSON(w, 200, map[string]any{"jsonrpc": "2.0", "id": "unmatched", "result": map[string]any{"content": []any{}}})
 				}
 				return
 			}
@@ -168,8 +189,11 @@ func newFixture(
 		Servers: map[string]settings.Server{"shop": {URL: f.remote.URL, Token: upstreamToken}},
 		Tools:   map[string]settings.Tool{},
 	}
-	for _, name := range []string{"lookup", "refund"} {
-		cfg.Tools["shop/"+name] = settings.Tool{Server: "shop", Name: name, AgentName: "shop__" + name}
+	if policy == nil {
+		policy = map[string]settings.Rule{"lookup": {}, "refund": {}}
+	}
+	for name, rule := range policy {
+		cfg.Tools["shop/"+name] = settings.Tool{Server: "shop", Name: name, AgentName: "shop__" + name, Rule: rule}
 	}
 	f.gateway, err = New(context.Background(), cfg, f.store, testKey, slog.New(slog.NewTextHandler(&f.logs, nil)))
 	if err != nil {
@@ -191,12 +215,31 @@ type credentials struct {
 
 func (f *fixture) request(t *testing.T, method, path, token, body string, status int) []byte {
 	t.Helper()
+	return f.requestVersion(t, method, path, token, body, status, "")
+}
+
+func (f *fixture) requestVersion(t *testing.T, method, path, token, body string, status int, version string) []byte {
+	t.Helper()
 	req, err := http.NewRequest(method, f.http.URL+path, strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if version != "" {
+		req.Header.Set("MCP-Protocol-Version", version)
+		var call struct {
+			Method string `json:"method"`
+			Params struct {
+				Name string `json:"name"`
+			} `json:"params"`
+		}
+		if json.Unmarshal([]byte(body), &call) != nil {
+			t.Fatal("invalid versioned request")
+		}
+		req.Header.Set("Mcp-Method", call.Method)
+		req.Header.Set("Mcp-Name", call.Params.Name)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
@@ -411,8 +454,8 @@ func TestDenyByDefault(t *testing.T) {
 	root := f.start(t, "shop/refund")
 	c := f.client(t, root.Token)
 	for _, name := range []string{"shop__hidden", "shop/hidden", "shop__lookup", "shop/lookup", "shop/refund", "refund", "other__refund"} {
-		_, err := c.CallTool(context.Background(), &mcp.CallToolParams{Name: name, Arguments: map[string]any{}})
-		if err == nil || !strings.Contains(err.Error(), refusal) {
+		result, err := c.CallTool(context.Background(), &mcp.CallToolParams{Name: name, Arguments: map[string]any{}})
+		if err != nil || !result.IsError || result.Content[0].(*mcp.TextContent).Text != refusal {
 			t.Fatalf("%s was not refused with fixed message", name)
 		}
 	}
@@ -438,13 +481,13 @@ func TestStrictArguments(t *testing.T) {
 	for _, args := range []string{`{"x":1,"x":2}`, `{"x":{"a":1,"a":2}}`, `{"x":[{"a":1,"a":2}]}`, `null`, `[]`, `1`} {
 		// Raw HTTP preserves duplicate members that a normal SDK client would collapse.
 		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shop__refund","arguments":` + args + `}}`
-		status := 400
-		if args == `null` || args == `[]` || args == `1` {
-			status = 200
+		status := 200
+		if strings.HasPrefix(args, "{") {
+			status = 400
 		}
 		reply := f.request(t, "POST", "/mcp", root.Token, body, status)
-		if status == 200 && !bytes.Contains(reply, []byte(refusal)) {
-			t.Fatal("nonobject accepted")
+		if status == 200 && !bytes.Contains(reply, []byte(argumentsRefusal)) {
+			t.Fatal("invalid arguments accepted")
 		}
 	}
 	f.mu.Lock()
@@ -460,8 +503,8 @@ func TestStrictArguments(t *testing.T) {
 	if err != nil || result.IsError || result.StructuredContent == nil {
 		t.Fatalf("ordinary call failed: %v", err)
 	}
-	if result.Meta["private"] != nil || result.Content[0].(*mcp.TextContent).Meta != nil {
-		t.Fatal("result metadata leaked")
+	if result.Meta["private"] != nil || result.Content[0].(*mcp.TextContent).Meta["private"] != "metadata" {
+		t.Fatal("result metadata was not forwarded correctly")
 	}
 	value, _ := strictjson.Decode([]byte(args))
 	want, _ := strictjson.Encode(value)
@@ -549,8 +592,8 @@ func TestNoRetryOrRedirect(t *testing.T) {
 			root := f.start(t, "shop/refund")
 			c := f.client(t, root.Token)
 			f.fault.Store(mode)
-			_, err := c.CallTool(context.Background(), &mcp.CallToolParams{Name: "shop__refund", Arguments: map[string]any{"value": secretArgument}})
-			if err == nil || !strings.Contains(err.Error(), callFailure) || strings.Contains(err.Error(), secretArgument) {
+			result, err := c.CallTool(context.Background(), &mcp.CallToolParams{Name: "shop__refund", Arguments: map[string]any{"value": secretArgument}})
+			if err != nil || !result.IsError || result.Content[0].(*mcp.TextContent).Text != callFailure {
 				t.Fatal("transport error was not fixed")
 			}
 			f.mu.Lock()
@@ -583,7 +626,10 @@ func TestEndDuringCall(t *testing.T) {
 	c := f.client(t, root.Token)
 	done := make(chan error, 1)
 	go func() {
-		_, err := c.CallTool(context.Background(), &mcp.CallToolParams{Name: "shop__refund"})
+		result, err := c.CallTool(context.Background(), &mcp.CallToolParams{Name: "shop__refund"})
+		if err == nil && result.IsError {
+			err = fmt.Errorf("withheld")
+		}
 		done <- err
 	}()
 	<-entered
@@ -794,8 +840,8 @@ func TestGoroutinesClose(t *testing.T) {
 			root := f.start(t, "shop/refund")
 			c := f.client(t, root.Token)
 			f.fault.Store(mode)
-			_, err := c.CallTool(context.Background(), &mcp.CallToolParams{Name: "shop__refund"})
-			if (err == nil) != (mode == 0) {
+			result, err := c.CallTool(context.Background(), &mcp.CallToolParams{Name: "shop__refund"})
+			if err != nil || result.IsError != (mode != 0) {
 				t.Fatal("unexpected lifecycle call result")
 			}
 		})
@@ -902,11 +948,11 @@ func TestHeaderMismatchNotRetried(t *testing.T) {
 			if _, err := client.ListTools(context.Background(), nil); err != nil {
 				t.Fatal("tool listing failed")
 			}
-			_, err = client.CallTool(context.Background(), &mcp.CallToolParams{Name: "shop__refund", Arguments: map[string]any{"zone": "local"}})
-			if mismatch && err == nil {
+			result, err := client.CallTool(context.Background(), &mcp.CallToolParams{Name: "shop__refund", Arguments: map[string]any{"zone": "local"}})
+			if mismatch && (err != nil || !result.IsError) {
 				t.Fatal("header mismatch was not refused")
 			}
-			if !mismatch && err != nil {
+			if !mismatch && (err != nil || result.IsError) {
 				t.Fatal("ordinary header-bound tool did not work")
 			}
 			if got := calls.Load(); got != 1 {

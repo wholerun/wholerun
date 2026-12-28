@@ -24,19 +24,18 @@ type entry struct {
 	Parent    string    `json:"parent,omitempty"`
 	Key       string    `json:"key,omitempty"`
 	Amount    int64     `json:"amount,omitempty"`
-	Kind      string    `json:"kind,omitempty"`
-	Value     string    `json:"value,omitempty"`
+	Taint     bool      `json:"taint,omitempty"`
+	Values    []Value   `json:"values,omitempty"`
 }
 
 // entryFields lists the exact required fields beyond seq and type for each entry.
 // Rejecting missing and extra fields keeps replay independent of zero values.
 var entryFields = map[string]string{
-	"run":     "id principal tools hash expires",
-	"child":   "id parent tools hash",
-	"end":     "id",
-	"reserve": "key amount",
-	"taint":   "",
-	"seen":    "kind value",
+	"run":   "id principal tools hash expires",
+	"child": "id parent tools hash",
+	"end":   "id",
+	"admit": "",
+	"seen":  "values",
 }
 
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
@@ -51,7 +50,7 @@ func newRun() *run {
 		nodes:  make(map[string]*node),
 		hashes: make(map[string]bool),
 		totals: make(map[string]int64),
-		seen:   make(map[seenKey]bool),
+		seen:   make(map[Value]bool),
 	}
 }
 
@@ -87,6 +86,22 @@ func parseEntry(line []byte) (entry, error) {
 	if !ok {
 		return e, errDamage
 	}
+	if e.Type == "admit" {
+		if _, ok := m["taint"]; ok {
+			list += "taint "
+		}
+		_, key := m["key"]
+		_, amount := m["amount"]
+		if key != amount || (!key && !e.Taint) || (key && e.Key == "") {
+			return e, errDamage
+		}
+		if key {
+			list += "key amount"
+		}
+		if _, ok := m["taint"]; ok && !e.Taint {
+			return e, errDamage
+		}
+	}
 	allowed := strings.Fields("seq type " + list)
 	if len(m) != len(allowed) {
 		return e, errDamage
@@ -94,6 +109,18 @@ func parseEntry(line []byte) (entry, error) {
 	for _, key := range allowed {
 		if m[key] == nil {
 			return e, errDamage
+		}
+	}
+	if e.Type == "seen" {
+		values, ok := m["values"].([]any)
+		if !ok {
+			return e, errDamage
+		}
+		for _, v := range values {
+			fields, ok := v.(map[string]any)
+			if !ok || len(fields) != 2 || fields["kind"] == nil || fields["json"] == nil {
+				return e, errDamage
+			}
 		}
 	}
 	return e, nil
@@ -159,25 +186,38 @@ func (r *run) apply(e entry) error {
 				}
 			}
 		}
-	case "reserve":
-		if validateString(e.Key, MaxValueBytes) != nil || e.Amount <= 0 || r.totals[e.Key] > math.MaxInt64-e.Amount {
+	case "admit":
+		if (!e.Taint && e.Key == "") || (e.Taint && r.taint) {
 			return errDamage
 		}
-		if _, ok := r.totals[e.Key]; !ok && len(r.totals) >= MaxLimitKeys {
+		if e.Key != "" {
+			if validateString(e.Key, MaxValueBytes) != nil || e.Amount <= 0 || r.totals[e.Key] > math.MaxInt64-e.Amount {
+				return errDamage
+			}
+			if _, ok := r.totals[e.Key]; !ok && len(r.totals) >= MaxLimitKeys {
+				return errDamage
+			}
+		} else if e.Amount != 0 {
 			return errDamage
 		}
-		r.totals[e.Key] += e.Amount
-	case "taint":
-		if r.taint {
-			return errDamage
+		if e.Key != "" {
+			r.totals[e.Key] += e.Amount
 		}
-		r.taint = true
+		r.taint = r.taint || e.Taint
 	case "seen":
-		k := seenKey{e.Kind, e.Value}
-		if validateString(e.Kind, MaxValueBytes) != nil || validateString(e.Value, MaxValueBytes) != nil || r.seen[k] || len(r.seen) >= MaxSeenValues {
+		if len(e.Values) == 0 || len(e.Values) > MaxSeenValues-len(r.seen) {
 			return errDamage
 		}
-		r.seen[k] = true
+		added := make(map[Value]bool, len(e.Values))
+		for _, v := range e.Values {
+			if validateValue(v) != nil || r.seen[v] || added[v] {
+				return errDamage
+			}
+			added[v] = true
+		}
+		for _, v := range e.Values {
+			r.seen[v] = true
+		}
 	default:
 		return errDamage
 	}

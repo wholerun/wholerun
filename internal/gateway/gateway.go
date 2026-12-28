@@ -19,7 +19,9 @@ import (
 	"wholerun.dev/internal/state"
 )
 
-const refusal = "tool call refused"
+const refusal = "Refused: this tool is not available to this run."
+const argumentsRefusal = "Refused: the arguments could not be read."
+const ownerRefusal = "No record available."
 const callFailure = "tool call failed"
 
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -64,7 +66,7 @@ func New(ctx context.Context, cfg *settings.Settings, store *state.Store, startK
 		u := newUpstream(server)
 		g.servers[name] = u
 		catalogCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		session, err := u.connect(catalogCtx)
+		session, err := u.connect(catalogCtx, nil)
 		if err != nil {
 			cancel()
 			return nil, fmt.Errorf("servers.%s: connection failed", name)

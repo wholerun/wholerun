@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"wholerun.dev/internal/strictjson"
 )
 
 // Bounds keep one run's storage and replay work finite (R17).
@@ -48,11 +50,6 @@ type node struct {
 	ended  bool
 }
 
-// seenKey preserves both the rule kind and the exact remembered value (R13).
-type seenKey struct {
-	kind, value string
-}
-
 // run owns the shared state and append lock for a whole tree (R5, R14).
 type run struct {
 	mu     sync.Mutex
@@ -60,7 +57,7 @@ type run struct {
 	hashes map[string]bool
 	root   *node
 	totals map[string]int64
-	seen   map[seenKey]bool
+	seen   map[Value]bool
 	taint  bool
 	seq    uint64
 	size   int64
@@ -472,27 +469,51 @@ func (s *Store) Sweep() error {
 	return nil
 }
 
-// Reserve checks and counts a positive amount atomically across a tree (R5).
-func (s *Store) Reserve(token, key string, amount, max int64) error {
-	r, _, err := s.acquire(token)
+// Admit checks and persists one whole call under the run lock (R5, R6, R12, R13).
+func (s *Store) Admit(token string, c Call) error {
+	r, n, err := s.acquire(token)
 	if err != nil {
 		return err
 	}
 	defer r.mu.Unlock()
-	if err = validateString(key, MaxValueBytes); err != nil {
-		return err
-	}
-	if amount <= 0 || max <= 0 {
-		return ErrInvalid
-	}
-	total := r.totals[key]
-	if amount > max || total > max-amount {
+	if !subset([]string{c.Tool}, n.info.Tools) {
 		return ErrDenied
 	}
-	if _, ok := r.totals[key]; !ok && len(r.totals) >= MaxLimitKeys {
-		return ErrFull
+	for _, v := range c.Seen {
+		if err := validateValue(v); err != nil {
+			return err
+		}
+		if !r.seen[v] {
+			return ErrNotSeen
+		}
 	}
-	return s.append(r, entry{Type: "reserve", Key: key, Amount: amount})
+	if c.Taint && c.Untainted {
+		return ErrInvalid
+	}
+	if c.Untainted && r.taint {
+		return ErrTainted
+	}
+	e := entry{Type: "admit", Taint: c.Taint && !r.taint}
+	if c.Limit != nil {
+		l := c.Limit
+		if err := validateString(l.Key, MaxValueBytes); err != nil {
+			return err
+		}
+		if l.Amount <= 0 || l.Max <= 0 {
+			return ErrInvalid
+		}
+		if l.Amount > l.Max || r.totals[l.Key] > l.Max-l.Amount {
+			return ErrLimit
+		}
+		if _, ok := r.totals[l.Key]; !ok && len(r.totals) >= MaxLimitKeys {
+			return ErrFull
+		}
+		e.Key, e.Amount = l.Key, l.Amount
+	}
+	if !e.Taint && e.Key == "" {
+		return nil
+	}
+	return s.append(r, e)
 }
 
 // Total reads the reservations shared by a root and all its descendants.
@@ -508,19 +529,6 @@ func (s *Store) Total(token, key string) (int64, error) {
 	return r.totals[key], nil
 }
 
-// Taint durably marks the whole tree before an untrusted read (R12, R14).
-func (s *Store) Taint(token string) error {
-	r, _, err := s.acquire(token)
-	if err != nil {
-		return err
-	}
-	defer r.mu.Unlock()
-	if r.taint {
-		return nil
-	}
-	return s.append(r, entry{Type: "taint"})
-}
-
 // Tainted reads the shared, irreversible taint bit.
 func (s *Store) Tainted(token string) (bool, error) {
 	r, _, err := s.acquire(token)
@@ -531,40 +539,40 @@ func (s *Store) Tainted(token string) (bool, error) {
 	return r.taint, nil
 }
 
-// Remember persists an allowed value before releasing its result (R14).
-func (s *Store) Remember(token, kind, value string) error {
-	r, _, err := s.acquire(token)
-	if err != nil {
-		return err
+func validateValue(v Value) error {
+	if validateString(v.Kind, MaxValueBytes) != nil || validateString(v.JSON, MaxValueBytes) != nil {
+		return ErrInvalid
 	}
-	defer r.mu.Unlock()
-	if err = validateString(kind, MaxValueBytes); err != nil {
-		return err
+	if _, err := strictjson.Decode([]byte(v.JSON)); err != nil {
+		return ErrInvalid
 	}
-	if err = validateString(value, MaxValueBytes); err != nil {
-		return err
-	}
-	if r.seen[seenKey{kind, value}] {
-		return nil
-	}
-	if len(r.seen) >= MaxSeenValues {
-		return ErrFull
-	}
-	return s.append(r, entry{Type: "seen", Kind: kind, Value: value})
+	return nil
 }
 
-// Seen checks values shared by the tree, including ended descendants (R4b).
-func (s *Store) Seen(token, kind, value string) (bool, error) {
+// Remember saves a result's new values together and proves the run is live (R14).
+func (s *Store) Remember(token string, values []Value) error {
 	r, _, err := s.acquire(token)
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer r.mu.Unlock()
-	if err = validateString(kind, MaxValueBytes); err != nil {
-		return false, err
+	added := make(map[Value]bool)
+	var fresh []Value
+	for _, v := range values {
+		if err := validateValue(v); err != nil {
+			return err
+		}
+		if r.seen[v] || added[v] {
+			continue
+		}
+		if len(r.seen)+len(fresh) >= MaxSeenValues {
+			return ErrFull
+		}
+		added[v] = true
+		fresh = append(fresh, v)
 	}
-	if err = validateString(value, MaxValueBytes); err != nil {
-		return false, err
+	if len(fresh) == 0 {
+		return nil
 	}
-	return r.seen[seenKey{kind, value}], nil
+	return s.append(r, entry{Type: "seen", Values: fresh})
 }

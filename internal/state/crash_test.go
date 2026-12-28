@@ -185,7 +185,7 @@ func crashWorker() {
 		wg.Go(func() {
 			for {
 				err := call(func() error {
-					return s.Reserve(root, "crash", 1, 1_000_000_000_000)
+					return s.Admit(root, Call{Tool: "read", Taint: true, Limit: &Limit{Key: "crash", Amount: 1, Max: 1_000_000_000_000}})
 				})
 				if err != nil {
 					os.Exit(7)
@@ -198,7 +198,7 @@ func crashWorker() {
 		for i := 0; ; i++ {
 			v := epoch + "/" + strconv.Itoa(i)
 			err := call(func() error {
-				return s.Remember(root, "crash", v)
+				return s.Remember(root, []Value{remembered("crash", v)})
 			})
 			if errors.Is(err, ErrFull) {
 				continue
@@ -211,7 +211,7 @@ func crashWorker() {
 	})
 	wg.Go(func() {
 		if call(func() error {
-			return s.Taint(root)
+			return s.Admit(root, Call{Tool: "read", Taint: true})
 		}) != nil {
 			os.Exit(9)
 		}
@@ -279,10 +279,11 @@ func checkLedger(t *testing.T, s *Store, root string, original Info, path string
 		switch e.Op {
 		case "reserve":
 			count++
+			taint = true
 		case "taint":
 			taint = true
 		case "seen":
-			ok, err := s.Seen(root, "crash", e.Value)
+			ok, err := testSeen(s, root, remembered("crash", e.Value))
 			must(t, err)
 			if !ok {
 				t.Fatal("acknowledged seen value lost")
@@ -328,4 +329,107 @@ func checkLedger(t *testing.T, s *Store, root string, original Info, path string
 		}
 	}
 	return len(entries)
+}
+
+// Unlike the load test, these kills target each admission I/O boundary directly.
+func TestCrashAdmission(t *testing.T) {
+	if stage := os.Getenv("WHOLERUN_ADMISSION_STAGE"); stage != "" {
+		s, err := Open(os.Getenv("WHOLERUN_STATE"), time.Hour)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(20)
+		}
+		stop := func() {
+			fmt.Fprintln(os.Stdout, "ready")
+			// The parent kills the worker while it is inside the selected boundary.
+			var b [1]byte
+			_, _ = os.Stdin.Read(b[:])
+			os.Exit(22)
+		}
+		real := s.ops
+		s.ops.write = func(f *os.File, b []byte) (int, error) {
+			if stage == "before-write" {
+				stop()
+			}
+			if stage == "partial-write" {
+				n, err := real.write(f, b[:len(b)/2])
+				if err != nil {
+					return n, err
+				}
+				stop()
+			}
+			n, err := real.write(f, b)
+			if stage == "after-write" {
+				stop()
+			}
+			return n, err
+		}
+		s.ops.sync = func(f *os.File) error {
+			if stage == "before-sync" {
+				stop()
+			}
+			err := real.sync(f)
+			if stage == "after-sync" {
+				stop()
+			}
+			return err
+		}
+		err = s.Admit(os.Getenv("WHOLERUN_TOKEN"), Call{Tool: "read", Taint: true, Limit: &Limit{Key: "key", Amount: 1, Max: 1}})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(21)
+		}
+		stop()
+	}
+	t.Parallel()
+	for _, stage := range []string{"before-write", "partial-write", "after-write", "before-sync", "after-sync", "admitted"} {
+		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
+			s := openTest(t)
+			token, _ := startTest(t, s)
+			must(t, s.Close())
+			cmd := exec.Command(os.Args[0], "-test.run=^TestCrashAdmission$")
+			cmd.Env = append(os.Environ(), "WHOLERUN_ADMISSION_STAGE="+stage, "WHOLERUN_STATE="+s.dir, "WHOLERUN_TOKEN="+token)
+			stdout, err := cmd.StdoutPipe()
+			must(t, err)
+			stdin, err := cmd.StdinPipe()
+			must(t, err)
+			defer stdin.Close()
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			must(t, cmd.Start())
+			t.Cleanup(func() { _ = cmd.Process.Kill() })
+			ready := make(chan bool, 1)
+			go func() {
+				scan := bufio.NewScanner(stdout)
+				ready <- scan.Scan() && scan.Text() == "ready"
+			}()
+			select {
+			case ok := <-ready:
+				if !ok {
+					t.Fatalf("worker stopped before boundary: %v, stderr %q", cmd.Wait(), stderr.String())
+				}
+			case <-time.After(time.Minute):
+				_ = cmd.Process.Kill()
+				t.Fatalf("worker hung before boundary: %v, stderr %q", cmd.Wait(), stderr.String())
+			}
+			must(t, cmd.Process.Signal(syscall.SIGKILL))
+			if err := cmd.Wait(); err == nil {
+				t.Fatal("worker exited without kill")
+			}
+			reopened, err := Open(s.dir, time.Hour)
+			must(t, err)
+			defer reopened.Close()
+			assertCombined(t, reopened, token)
+			total, err := reopened.Total(token, "key")
+			must(t, err)
+			want := int64(1)
+			if stage == "before-write" || stage == "partial-write" {
+				want = 0
+			}
+			if total != want {
+				t.Fatal("unexpected admission recovery")
+			}
+		})
+	}
 }
