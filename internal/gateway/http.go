@@ -263,6 +263,13 @@ func (g *Gateway) mcp(w http.ResponseWriter, r *http.Request, token string, info
 func newServer() *mcp.Server {
 	return mcp.NewServer(
 		&mcp.Implementation{Name: "wholerun", Version: "1"},
-		&mcp.ServerOptions{Logger: quiet, Capabilities: &mcp.ServerCapabilities{}},
+		&mcp.ServerOptions{
+			Logger:       quiet,
+			Capabilities: &mcp.ServerCapabilities{},
+			// Catalogs depend on the run token, so shared caches must not reuse them.
+			SetCacheable: func(_ context.Context, _ mcp.Request, c *mcp.Cacheable) {
+				c.CacheScope = "private"
+			},
+		},
 	)
 }

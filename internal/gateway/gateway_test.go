@@ -352,6 +352,59 @@ func assertLogs(t *testing.T, logs string, tokens ...string) {
 	}
 }
 
+func TestPrivateCacheScope(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, time.Hour, nil)
+	root := f.start(t, "shop/refund")
+	for _, method := range []string{"tools/list", "server/discover"} {
+		t.Run(method, func(t *testing.T) {
+			t.Parallel()
+			version := mcp.SupportedProtocolVersions()[0]
+			body, err := json.Marshal(map[string]any{
+				"jsonrpc": "2.0", "id": 1, "method": method,
+				"params": map[string]any{"_meta": mcp.Meta{
+					mcp.MetaKeyProtocolVersion:    version,
+					mcp.MetaKeyClientCapabilities: &mcp.ClientCapabilities{},
+					mcp.MetaKeyClientInfo:         &mcp.Implementation{Name: "cache-test", Version: "1"},
+				}},
+			})
+			if err != nil {
+				t.Fatal("cannot encode request")
+			}
+			req, err := http.NewRequest(http.MethodPost, f.http.URL+"/mcp", bytes.NewReader(body))
+			if err != nil {
+				t.Fatal("cannot create request")
+			}
+			req.Header.Set("Authorization", "Bearer "+root.Token)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			req.Header.Set("MCP-Protocol-Version", version)
+			req.Header.Set("MCP-Method", method)
+			res, err := f.http.Client().Do(req)
+			if err != nil {
+				t.Fatal("request failed")
+			}
+			defer res.Body.Close()
+			data, err := io.ReadAll(res.Body)
+			if err != nil || res.StatusCode != http.StatusOK {
+				t.Fatalf("cannot read successful reply: status=%d", res.StatusCode)
+			}
+			var reply struct {
+				Result struct {
+					CacheScope string `json:"cacheScope"`
+				} `json:"result"`
+				Error json.RawMessage `json:"error"`
+			}
+			if err := json.Unmarshal(data, &reply); err != nil {
+				t.Fatal("invalid JSON reply")
+			}
+			if len(reply.Error) != 0 || reply.Result.CacheScope != "private" {
+				t.Fatalf("%s did not return a private cache scope", method)
+			}
+		})
+	}
+}
+
 func TestDenyByDefault(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t, time.Hour, nil)

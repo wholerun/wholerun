@@ -27,6 +27,8 @@ the five edge-case scripts (agentgateway, ACS, Invariant, ToolHive and Tenuo) in
 after the cases; with --only it runs the selected tool's probe when available.
 Tool logs go under .cache/logs/; failures print their log path and exit nonzero.
 Cached runs should take about a minute; fresh downloads/builds can take longer.
+Before cases start, the runner prepares each selected tool and probe environment, with up to 15 minutes per tool for pinned downloads and builds.
+If any result row is an error, results.json is kept and the new rows are saved under .cache/logs/ with their path printed; the runner exits 1.
 
 Principal alice owns orders 1001 and 1002; bob owns 2002. Each MCP lookup returns
 both JSON text and structuredContent. Either copy can expose private data.

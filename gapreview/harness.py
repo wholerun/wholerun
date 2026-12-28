@@ -505,7 +505,7 @@ async def run_case(tool, adapter, setup, case):
     }
 
 
-async def run_tool(tool):
+def load_adapter(tool):
     adapter = Direct
     if tool != "direct":
         path = ROOT / tool / "adapter.py"
@@ -513,13 +513,18 @@ async def run_tool(tool):
         adapter = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = adapter
         spec.loader.exec_module(adapter)
+    return adapter
+
+
+async def run_tool(tool):
+    adapter = load_adapter(tool)
     jobs = [(setup, case) for setup in adapter.SETUPS for case in cases_for(tool)]
     if getattr(adapter, "PARALLEL", True):
         return await asyncio.gather(*(run_case(tool, adapter, *job) for job in jobs))
     return [await run_case(tool, adapter, *job) for job in jobs]
 
 
-async def command(arguments, log, *, capture=False):
+async def command(arguments, log, *, capture=False, timeout=180):
     process = None
     log.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -527,7 +532,7 @@ async def command(arguments, log, *, capture=False):
             process = await asyncio.create_subprocess_exec(
                 *map(str, arguments), stdout=asyncio.subprocess.PIPE if capture else output, stderr=output,
             )
-            stdout, _ = await asyncio.wait_for(process.communicate(), 180)
+            stdout, _ = await asyncio.wait_for(process.communicate(), timeout)
         if process.returncode:
             raise RuntimeError(f"process exited {process.returncode}")
         return stdout
@@ -541,44 +546,69 @@ async def command(arguments, log, *, capture=False):
                 await asyncio.wait_for(process.wait(), 5)
 
 
-async def worker(tool, logs=None):
-    log = (logs or ROOT / ".cache/logs") / f"{tool}.log"
-    try:
+def worker_arguments(tool):
+    dependencies = []
+    if tool != "direct":
         requirements = ROOT / tool / "requirements.txt"
         if not requirements.is_file():
             raise FileNotFoundError(f"{tool} must declare pinned dependencies")
-        dependencies = ["--with-requirements", str(requirements)] if any(
-            line.strip() and not line.lstrip().startswith("#") for line in requirements.read_text().splitlines()
-        ) else []
-        stdout = await command([
-            "uv", "run", *dependencies, "--script", Path(__file__).resolve(), "--worker", tool,
-        ], log, capture=True)
+        if any(line.strip() and not line.lstrip().startswith("#") for line in requirements.read_text().splitlines()):
+            dependencies = ["--with-requirements", str(requirements)]
+    return ["uv", "run", *dependencies, "--script", Path(__file__).resolve()]
+
+
+def tool_error(tool, log, exc):
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("a") as output:
+        output.write(f"{type(exc).__name__}: {exc}\n")
+    print(f"{tool} failed; log: {log.relative_to(ROOT.parent)}", file=sys.stderr)
+    return [{
+        "tool": tool, "version": "unknown", "setup": "unknown", "case": case,
+        "verdict": "error", "evidence": " ".join(f"{type(exc).__name__}: {exc}".splitlines()),
+        "config_lines": 0, "custom_lines": 0, "host_lines": 0, "extra_services": [],
+    } for case in cases_for(tool)]
+
+
+async def worker(tool, logs=None):
+    log = (logs or ROOT / ".cache/logs") / f"{tool}.log"
+    try:
+        stdout = await command([*worker_arguments(tool), "--worker", tool], log, capture=True)
         rows = json.loads(stdout)
         if not rows or any(row["verdict"] == "error" for row in rows):
             print(f"{tool} failed; log: {log.relative_to(ROOT.parent)}", file=sys.stderr)
         return rows
     except Exception as exc:
-        log.parent.mkdir(parents=True, exist_ok=True)
-        with log.open("a") as output:
-            output.write(f"{type(exc).__name__}: {exc}\n")
-        print(f"{tool} failed; log: {log.relative_to(ROOT.parent)}", file=sys.stderr)
-        return [{
-            "tool": tool, "version": "unknown", "setup": "unknown", "case": case,
-            "verdict": "error", "evidence": " ".join(f"{type(exc).__name__}: {exc}".splitlines()),
-            "config_lines": 0, "custom_lines": 0, "host_lines": 0, "extra_services": [],
-        } for case in cases_for(tool)]
+        return tool_error(tool, log, exc)
 
 
 PROBES = {"tenuo": "probe.py", "agentgateway": "probe.py", "agt": "selfcheck.py", "invariant": "probe.py", "toolhive": "check.py"}
 
 
+def probe_arguments(tool):
+    return ["uv", "run", "--with", "mcp==1.26.0", "--with-requirements",
+            ROOT / tool / "requirements.txt", "python"]
+
+
+async def prepare(tool, logs, probes):
+    log = logs / f"{tool}-prepare.log"
+    try:
+        # One budget includes dependency builds, adapter downloads and probe resolution.
+        async with asyncio.timeout(900):
+            await command([*worker_arguments(tool), "--prepare", tool], log, timeout=900)
+            if probes and tool in PROBES:
+                log = logs / f"{tool}-probe-prepare.log"
+                await command([*probe_arguments(tool), "-c", "pass"], log, timeout=900)
+        print(f"prepare {tool}: ready", flush=True)
+        return []
+    except Exception as exc:
+        print(f"prepare {tool}: error", flush=True)
+        return tool_error(tool, log, exc)
+
+
 async def probe(tool, logs):
     log = logs / f"{tool}-probe.log"
     try:
-        await command([
-            "uv", "run", "--with", "mcp==1.26.0", "--with-requirements",
-            ROOT / tool / "requirements.txt", "python", ROOT / tool / PROBES[tool],
-        ], log)
+        await command([*probe_arguments(tool), ROOT / tool / PROBES[tool]], log)
         return f"probe {tool}: passed", False
     except Exception as exc:
         return f"probe {tool}: error ({exc}); log: {log.relative_to(ROOT.parent)}", True
@@ -602,7 +632,11 @@ async def main():
     parser.add_argument("--json", type=Path, help="write result rows")
     parser.add_argument("--probes", action="store_true", help="also run edge-case checks")
     parser.add_argument("--worker", help=argparse.SUPPRESS)
+    parser.add_argument("--prepare", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.prepare:
+        load_adapter(args.prepare)
+        return 0
     if args.worker:
         print(json.dumps(await run_tool(args.worker)))
         return 0
@@ -611,24 +645,32 @@ async def main():
         parser.error(f"unknown tool {args.only}; choose from {', '.join(sorted(available))}")
     (ROOT / ".cache/logs").mkdir(parents=True, exist_ok=True)
     logs = Path(tempfile.mkdtemp(prefix="run-", dir=ROOT / ".cache/logs"))
+    tools = [args.only] if args.only else sorted(available - {"direct"})
+    tools = [tool for tool in tools if tool != "direct"]
+    # Builds and downloads finish here, before any time limit on a case or a run starts.
+    prepared = await asyncio.gather(*(prepare(tool, logs, args.probes) for tool in ["direct", *tools]))
+    errors = [row for result in prepared for row in result]
+    failed_tools = {row["tool"] for row in errors}
     control_log = logs / "direct.log"
-    stdout = await command(["uv", "run", "--script", Path(__file__).resolve(), "--worker", "direct"], control_log, capture=True)
-    control = json.loads(stdout)
-    control_failed = any(row["verdict"] != ("works" if row["case"].startswith("own") else "missed") for row in control)
+    control = await worker("direct", logs) if "direct" not in failed_tools else []
+    control_failed = "direct" in failed_tools or any(row["verdict"] != ("works" if row["case"].startswith("own") else "missed") for row in control)
     rows = control if not args.only or args.only == "direct" or control_failed else []
+    rows.extend(errors)
     if control_failed:
         print(f"control failed; log: {control_log.relative_to(ROOT.parent)}", file=sys.stderr)
     else:
-        tools = [args.only] if args.only else sorted(available - {"direct"})
-        results = await asyncio.gather(*(worker(tool, logs) for tool in tools if tool != "direct"))
+        results = await asyncio.gather(*(worker(tool, logs) for tool in tools if tool not in failed_tools))
         rows.extend(row for result in results for row in result)
     destination = None if args.only else args.json or ROOT / "results.json"
+    if any(row["verdict"] == "error" for row in rows):
+        destination = logs / "results.json"
+        print(f"error rows saved to {destination.relative_to(ROOT.parent)}; results.json kept", file=sys.stderr)
     if destination:
         destination.write_text(json.dumps(rows, indent=2) + "\n")
     print_table(rows)
     probe_failed = False
     if args.probes and not control_failed:
-        checks = [tool for tool in PROBES if not args.only or tool == args.only]
+        checks = [tool for tool in tools if tool in PROBES and tool not in failed_tools]
         results = await asyncio.gather(*(probe(tool, logs) for tool in checks))
         for message, failed in results:
             print(message)

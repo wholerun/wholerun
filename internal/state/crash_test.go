@@ -95,12 +95,15 @@ func TestCrash(t *testing.T) {
 					}
 					finished <- pending
 				}()
+				// The wait only catches a hang, so it is long: a busy disk can make
+				// the first sync slow. A worker that exits early is reported at once.
 				select {
 				case <-ready:
-				case <-time.After(5 * time.Second):
+				case pending := <-finished:
+					t.Fatalf("round %d: worker stopped before its first save: %v, %d pending, stderr %q", iteration, cmd.Wait(), pending, stderr.String())
+				case <-time.After(time.Minute):
 					_ = cmd.Process.Kill()
-					_ = cmd.Wait()
-					t.Fatal("worker did not become ready")
+					t.Fatalf("round %d: no save within a minute: %v, stderr %q", iteration, cmd.Wait(), stderr.String())
 				}
 				// This timer chooses the crash instant; it does not synchronize worker operations.
 				timer := time.NewTimer(time.Duration(2+(iteration*7)%19) * time.Millisecond)
@@ -126,6 +129,9 @@ func TestCrash(t *testing.T) {
 		})
 	}
 	t.Cleanup(func() {
+		if t.Failed() {
+			return // The round counts below only mean something for complete runs.
+		}
 		t.Logf("kills during operations: %d/60; rounds with new acknowledgements: %d/60", landed.Load(), acknowledgedRounds.Load())
 		if count := landed.Load(); count < 30 {
 			t.Errorf("only %d of 60 kills landed with an operation in progress; need at least 30", count)
@@ -139,6 +145,7 @@ func TestCrash(t *testing.T) {
 func crashWorker() {
 	s, err := Open(os.Getenv("WHOLERUN_STATE"), time.Hour)
 	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(3)
 	}
 	f, err := os.OpenFile(os.Getenv("WHOLERUN_LEDGER"), os.O_WRONLY|os.O_APPEND, 0600)

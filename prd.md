@@ -133,7 +133,7 @@ The comparison page also shows **where agentgateway wins**: scale, speed, authen
 
 Each one is reviewed and rerun by a second session before the next starts.
 
-- [ ] **M1 Runs and state.** One settings file, start key, run and sub-agent tokens, deny by default, state file, restart. A setting whose rule is not built yet stops startup. **Done when** R1-R4b and R14-R18a pass, with the crash and order tests running on the state code.
+- [x] **M1 Runs and state.** One settings file, start key, run and sub-agent tokens, deny by default, state file, restart. A setting whose rule is not built yet stops startup. **Done when** R1-R4b and R14-R18a pass, with the crash and order tests running on the state code.
 - [ ] **M2 The five rules.** **Done when** R5-R13a pass through the gateway, the shared cases pass, and the crash test passes through the gateway.
 - [ ] **M3 Attack it.** The full suite in section 6, and the audit log. **Done when** every attack is shown both ways, or paired with an allowed action, and R19 passes.
 - [ ] **M4 Compare and explain.** wholerun joins the shared comparison. README (which now says we decided not to build a gateway), quickstart, threat model, limits, and a one-page site for wholerun.dev, all local. **Done when** section 5 passes from a fresh clone, except the new-user check.

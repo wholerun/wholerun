@@ -514,17 +514,25 @@ async def open(setup, case, shop):
             calls = []
             active = 0
             max_active = 0
+            parallel = False
+            started = {}
             failure = False
             control_failure = False
 
-            async def fake_command(arguments, log, *, capture=False):
+            async def fake_command(arguments, log, *, capture=False, timeout=180):
                 nonlocal active, max_active
                 arguments = list(map(str, arguments))
+                if timeout == 900:
+                    return None
                 tool = arguments[-1] if capture else Path(arguments[-1]).parent.name
                 calls.append((tool, capture))
                 active += 1
                 max_active = max(active, max_active)
-                await asyncio.sleep(.01)
+                if parallel and tool != "direct":
+                    if tool == "first":
+                        await started[capture].wait()
+                    else:
+                        started[capture].set()
                 active -= 1
                 if not capture:
                     if failure:
@@ -539,6 +547,9 @@ async def open(setup, case, shop):
                 } for case in CASES]).encode()
 
             async def run(*arguments):
+                nonlocal parallel, started
+                parallel = "--only" not in arguments
+                started = {capture: asyncio.Event() for capture in (True, False)}
                 with patch.object(harness, "ROOT", root), patch.object(harness, "command", fake_command), \
                      patch.object(harness, "PROBES", {"first": "probe.py", "second": "check.py"}), \
                      patch.object(sys, "argv", ["harness.py", *arguments]), \
@@ -557,12 +568,108 @@ async def open(setup, case, shop):
             self.assertEqual((root / "results.json").read_bytes(), saved)
             failure = True
             self.assertEqual(await run(), 1)
+            self.assertEqual((root / "results.json").read_bytes(), saved)
+            artifacts = list((root / ".cache/logs").glob("run-*/results.json"))
+            self.assertTrue(any(row["verdict"] == "error" for row in json.loads(artifacts[-1].read_text())))
             self.assertEqual(await run("--only", "first", "--probes"), 1)
             failure = False
             control_failure = True
             calls.clear()
             self.assertEqual(await run(), 1)
             self.assertEqual(calls, [("direct", True)])
+            self.assertEqual((root / "results.json").read_bytes(), saved)
+
+    async def test_preparation_barrier_and_matching_uv_arguments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for tool, pins in (("first", "package==1"), ("second", "")):
+                (root / tool).mkdir()
+                (root / tool / "adapter.py").touch()
+                (root / tool / "requirements.txt").write_text(pins)
+            commands = {}
+            prepared = set()
+            second_started = asyncio.Event()
+
+            async def fake_command(arguments, log, *, capture=False, timeout=180):
+                arguments = list(map(str, arguments))
+                commands[log.name] = arguments
+                if timeout == 900:
+                    if log.name == "first-prepare.log":
+                        await second_started.wait()
+                    if log.name == "second-prepare.log":
+                        second_started.set()
+                    prepared.add(log.name)
+                    return
+                # A captured command starts the worker and therefore its case clocks.
+                self.assertEqual(prepared, {"direct-prepare.log", "first-prepare.log", "second-prepare.log",
+                                           "first-probe-prepare.log", "second-probe-prepare.log"})
+                self.assertEqual(timeout, 180)
+                if not capture:
+                    return
+                tool = arguments[-1]
+                return json.dumps([{
+                    "tool": tool, "version": "test", "setup": "stock", "case": case,
+                    "verdict": "works" if case.startswith("own") else "missed",
+                    "evidence": "fixture", "config_lines": 0, "custom_lines": 0,
+                    "host_lines": 0, "extra_services": [],
+                } for case in CASES]).encode()
+
+            with patch.object(harness, "ROOT", root), patch.object(harness, "command", fake_command), \
+                 patch.object(harness, "PROBES", {"first": "probe.py", "second": "check.py"}), \
+                 patch.object(sys, "argv", ["harness.py", "--probes"]), redirect_stdout(io.StringIO()):
+                self.assertEqual(await harness.main(), 0)
+            for tool in ("direct", "first", "second"):
+                self.assertEqual(commands[f"{tool}-prepare.log"][:-2], commands[f"{tool}.log"][:-2])
+                self.assertEqual(commands[f"{tool}-prepare.log"][-2:], ["--prepare", tool])
+            for tool in ("first", "second"):
+                self.assertEqual(commands[f"{tool}-probe-prepare.log"][:-2], commands[f"{tool}-probe.log"][:-1])
+            self.assertIn("--with-requirements", commands["first-prepare.log"])
+            self.assertNotIn("--with-requirements", commands["second-prepare.log"])
+
+    async def test_preparation_failure_keeps_results_and_runs_other_tools(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            saved = b"committed results\n"
+            (root / "results.json").write_bytes(saved)
+            for tool in ("first", "second"):
+                (root / tool).mkdir()
+                (root / tool / "adapter.py").touch()
+                (root / tool / "requirements.txt").touch()
+            workers = []
+
+            async def fake_command(arguments, log, *, capture=False, timeout=180):
+                if log.name == "first-prepare.log":
+                    raise TimeoutError("preparation failed")
+
+            async def fake_worker(tool, logs):
+                workers.append(tool)
+                return [{"tool": tool, "version": "test", "setup": "stock", "case": "own",
+                         "verdict": "works", "evidence": "fixture", "config_lines": 0,
+                         "custom_lines": 0, "host_lines": 0, "extra_services": []}]
+
+            output = io.StringIO()
+            with patch.object(harness, "ROOT", root), patch.object(harness, "command", fake_command), \
+                 patch.object(harness, "worker", fake_worker), patch.object(sys, "argv", ["harness.py"]), \
+                 redirect_stdout(output), redirect_stderr(output):
+                self.assertEqual(await harness.main(), 1)
+            self.assertEqual(workers, ["direct", "second"])
+            self.assertEqual((root / "results.json").read_bytes(), saved)
+            artifact, = (root / ".cache/logs").glob("run-*/results.json")
+            self.assertIn(str(artifact.relative_to(root.parent)), output.getvalue())
+            self.assertTrue(any(row["tool"] == "first" and row["verdict"] == "error"
+                                for row in json.loads(artifact.read_text())))
+
+    async def test_prepare_imports_adapter_without_starting_case_clock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "fixture").mkdir()
+            (root / "fixture/adapter.py").write_text("raise RuntimeError('adapter preparation ran')\n")
+            with patch.object(harness, "ROOT", root), \
+                 patch.object(sys, "argv", ["harness.py", "--prepare", "fixture"]), \
+                 patch.object(harness, "run_case") as case:
+                with self.assertRaisesRegex(RuntimeError, "adapter preparation ran"):
+                    await harness.main()
+                case.assert_not_called()
 
     async def test_after_cannot_rewrite_trace_or_supply_verdict(self):
         class Detector(Direct):

@@ -11,7 +11,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -252,49 +251,84 @@ func TestReplayExpiry(t *testing.T) {
 }
 
 func FuzzReplay(f *testing.F) {
-	e := entry{Seq: 1, Type: "run", ID: "ABCDEFGHIJKLMNOPQRSTUVWXYZ", Principal: "account", Tools: []string{"read"}, Hash: hash("seed"), Expires: time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC)}
-	b, _ := encodeEntry(e)
-	f.Add(b)
-	for _, next := range []entry{
-		{Seq: 2, Type: "child", ID: "AAAAAAAAAAAAAAAAAAAAAAAAAA", Parent: e.ID, Tools: []string{"read"}, Hash: hash("child")},
+	root := entry{Seq: 1, Type: "run", ID: "ABCDEFGHIJKLMNOPQRSTUVWXYZ", Principal: "account", Tools: []string{"read"}, Hash: hash("seed"), Expires: time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC)}
+	var history []byte
+	for _, e := range []entry{
+		root,
+		{Seq: 2, Type: "child", ID: "AAAAAAAAAAAAAAAAAAAAAAAAAA", Parent: root.ID, Tools: []string{"read"}, Hash: hash("child")},
 		{Seq: 3, Type: "reserve", Key: "key", Amount: 7},
 		{Seq: 4, Type: "taint"},
 		{Seq: 5, Type: "seen", Kind: "kind", Value: "value"},
 		{Seq: 6, Type: "end", ID: "AAAAAAAAAAAAAAAAAAAAAAAAAA"},
 	} {
-		line, _ := encodeEntry(next)
-		b = append(b, line...)
+		line, err := strictjson.Encode(e)
+		if err != nil {
+			f.Fatal("cannot encode seed")
+		}
+		if len(history) > 0 {
+			history = append(history, '\n')
+		}
+		history = append(history, line...)
+		// Every prefix is a real history; exercise intact and damaged tails.
+		for selector := uint8(0); selector < 8; selector++ {
+			f.Add(bytes.Clone(history), selector)
+		}
 	}
-	f.Add(b)
-	f.Add(b[:len(b)-1])
-	f.Add([]byte("invalid\n"))
-	f.Fuzz(func(t *testing.T, b []byte) {
-		if len(b) > MaxFileSize {
+	f.Add([]byte("invalid"), uint8(0))
+	f.Fuzz(func(t *testing.T, lines []byte, selector uint8) {
+		if len(lines) > MaxFileSize {
 			return
 		}
-		name := e.ID + ".run"
-		dir := install(t, name, b)
-		s, err := Open(dir, time.Hour)
+		var data []byte
+		parts := bytes.Split(lines, []byte{'\n'})
+		for i, line := range parts {
+			sum := checksum(line)
+			// Keep checksum failures reachable without screening out JSON mutations.
+			if selector&1 != 0 && i == int(selector>>3)%len(parts) {
+				sum ^= 1
+			}
+			data = fmt.Appendf(data, "%08x %s\n", sum, line)
+		}
+		if selector&2 != 0 {
+			data = data[:len(data)-1]
+			if selector&4 != 0 {
+				data = append(data, 'x') // Torn final newline (R16).
+			}
+		}
+		name := root.ID + ".run"
+		p, err := readRun(name, data)
 		if err != nil {
 			return
 		}
-		var first *run
-		for _, r := range s.roots {
-			first = r
+		r := p.r
+		if len(r.nodes) > MaxChildren+1 || len(r.totals) > MaxLimitKeys || len(r.seen) > MaxSeenValues || len(r.hashes) != len(r.nodes) {
+			t.Fatal("replay exceeded state bounds")
 		}
-		var before []byte
-		if first != nil {
-			before = snapshot(t, first)
+		for _, total := range r.totals {
+			if total <= 0 {
+				t.Fatal("nonpositive total")
+			}
 		}
-		must(t, s.Close())
-		s, err = Open(dir, time.Hour)
+		for _, n := range r.nodes {
+			if n.depth < 0 || n.depth > MaxDepth || len(n.info.Tools) == 0 || len(n.info.Tools) > MaxTools {
+				t.Fatal("replay exceeded node bounds")
+			}
+			if n.parent != nil && (!subset(n.info.Tools, n.parent.info.Tools) || n.depth != n.parent.depth+1) {
+				t.Fatal("child widened access or has invalid depth")
+			}
+		}
+		if p.cut >= 0 {
+			if p.cut > int64(len(data)) {
+				t.Fatal("invalid recovery cut")
+			}
+			data = data[:p.cut]
+			if p.newline {
+				data = append(data, '\n')
+			}
+		}
+		after, err := readRun(name, data)
 		must(t, err)
-		defer s.Close()
-		var after []byte
-		for _, r := range s.roots {
-			after = snapshot(t, r)
-		}
-		if !reflect.DeepEqual(before, after) {
+		if after.cut != -1 || after.newline || after.remove != p.remove || r.size != int64(len(data)) || after.r.size != r.size || !bytes.Equal(snapshot(t, r), snapshot(t, after.r)) {
 			t.Fatal("replay changed after recovery")
 		}
 	})
