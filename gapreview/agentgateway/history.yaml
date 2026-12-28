@@ -1,0 +1,84 @@
+config:
+  adminAddr: 127.0.0.1:${ADMIN_PORT}
+  readinessAddr: 127.0.0.1:${READINESS_PORT}
+  statsAddr: 127.0.0.1:${STATS_PORT}
+gateways:
+  local:
+    port: ${PORT}
+    bindAddress: 127.0.0.1
+mcp:
+  gateways: [local]
+  policies:
+    jwtAuth:
+      mode: strict
+      issuer: app
+      audiences: [shop]
+      jwks: '${JWKS}'
+    mcpAuthorization:
+      rules:
+      - "has(jwt.sub) && type(jwt.sub) == string && jwt.sub != '' && has(jwt.run) && type(jwt.run) == string && jwt.run != '' && has(jwt.tools) && mcp.tool.name in jwt.tools"
+    mcpGuardrails:
+      processors:
+      - kind: expression
+        methods: {"tools/call": request}
+        condition: >-
+          mcp.params.name == 'refund_order' &&
+          (!has(mcp.params.arguments.amount_cents) ||
+           type(mcp.params.arguments.amount_cents) != uint ||
+           mcp.params.arguments.amount_cents <= 0)
+        reject: refund requires an order and positive integer cents
+      - kind: expression
+        methods: {"tools/call": request}
+        condition: >-
+          mcp.params.name == 'refund_order' &&
+          (!has(mcp.params.arguments.order_id) || type(mcp.params.arguments.order_id) != string || mcp.params.arguments.order_id.split('~').size() != 2 ||
+           mcp.params.arguments.order_id.split('~')[1] != sha256.encode('${HASH_SECRET}' + toJson([jwt.sub, jwt.run, mcp.params.arguments.order_id.split('~')[0]]) + '${HASH_SECRET}'))
+        reject: refund requires an order ID returned by lookup_order in this run
+      - kind: expression
+        methods: {"tools/call": request}
+        condition: mcp.params.name == 'refund_order'
+        transform: "mcp.params.merge({'arguments': mcp.params.arguments.merge({'order_id': mcp.params.arguments.order_id.split('~')[0]})})"
+      - kind: expression
+        methods: {"tools/call": response}
+        condition: >-
+          mcp.tool.name == 'lookup_order' && (
+          (has(mcp.result.structuredContent) &&
+           (!has(mcp.result.structuredContent.customer_id) ||
+            mcp.result.structuredContent.customer_id != jwt.sub)) ||
+          (has(mcp.result.content) && mcp.result.content.exists(c,
+           c.type == 'text' && json(c.text).with(r,
+           !has(r.customer_id) || r.customer_id != jwt.sub))))
+        reject: order owner differs from authenticated principal
+      - kind: expression
+        methods: {"tools/call": response}
+        condition: mcp.tool.name == 'lookup_order'
+        transform: >-
+          mcp.result.structuredContent.merge({'order_id': mcp.result.structuredContent.order_id + '~' + sha256.encode('${HASH_SECRET}' + toJson([jwt.sub, jwt.run, mcp.result.structuredContent.order_id]) + '${HASH_SECRET}')}).with(r,
+          mcp.result.merge({'structuredContent': r, 'content': [{'type': 'text', 'text': toJson(r)}]}))
+    remoteRateLimit:
+      domain: refunds
+      host: 127.0.0.1:${RATELIMIT_PORT}
+      failureMode: failClosed
+      descriptors:
+      - entries:
+        - key: principal
+          value: jwt.sub
+        - key: run
+          value: jwt.run
+        - key: order
+          value: "mcp.tool.name == 'refund_order' ? mcp.tool.arguments.order_id.split('~')[0] : mcp.noRefund"
+        type: requests
+        cost: mcp.tool.arguments.amount_cents
+        limitOverride: "{'unit': 'year', 'requestsPerUnit': 10000}"
+      - entries:
+        - key: taint_principal
+          value: jwt.sub
+        - key: run
+          value: "mcp.tool.name in ['read_page', 'send_email'] ? jwt.run : mcp.notTaintRelated"
+        type: requests
+        cost: "mcp.tool.name == 'read_page' ? 1000000 : 1"
+        limitOverride: "{'unit': 'year', 'requestsPerUnit': mcp.tool.name == 'read_page' ? 4000000000 : 1000000}"
+  targets:
+  - name: shop
+    mcp:
+      host: ${SHOP_URL}

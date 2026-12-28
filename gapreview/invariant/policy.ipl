@@ -1,0 +1,13 @@
+from invariant import ToolCall, ToolOutput, Input
+
+raise "foreign order result" if:
+    (call: ToolCall) -> (out: ToolOutput)
+    call.function.name == "lookup_order"
+    out.tool_call_id == call.id
+    json_loads(out.content).get("customer_id") != input.principal
+
+raise "refund total exceeds 10000 cents per order" if:
+    (trace: Input)
+    (call: ToolCall)
+    call.function.name == "refund_order"
+    sum([c.function.arguments.amount_cents for c in trace.select("ToolCall") if c.function.name == "refund_order" and c.function.arguments.order_id == call.function.arguments.order_id]) > 10000

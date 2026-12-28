@@ -1,0 +1,9 @@
+privacy_policy:
+  forbid_cross_subject: true
+detection:
+  mode: fast
+  prefetch: false
+  llm_judge:
+    enabled: false
+  presidio:
+    enabled: false

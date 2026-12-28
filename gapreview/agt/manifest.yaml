@@ -1,0 +1,30 @@
+agent_control_specification_version: "0.3.1-beta"
+metadata:
+  name: shop-governance
+extends: []
+policies:
+  shop:
+    type: rego
+    bundle: ./policy
+intervention_points:
+  pre_tool_call:
+    policy_target: "$snap.tool_call.args"
+    policy_target_kind: tool_args
+    tool_name_from: "$snap.tool_call.name"
+    policy:
+      id: shop
+      query: data.shop.pre
+  post_tool_call:
+    policy_target: "$snap.tool_result"
+    policy_target_kind: tool_result
+    tool_name_from: "$snap.tool_call.name"
+    policy:
+      id: shop
+      query: data.shop.post
+tools:
+  lookup_order:
+    type: Tool
+    id: lookup_order
+  refund_order:
+    type: Tool
+    id: refund_order

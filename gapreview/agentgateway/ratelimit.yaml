@@ -1,0 +1,8 @@
+domain: refunds
+descriptors:
+- key: principal
+  descriptors:
+  - key: order
+    rate_limit:
+      unit: day
+      requests_per_unit: 10000

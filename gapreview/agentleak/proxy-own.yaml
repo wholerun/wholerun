@@ -1,0 +1,5 @@
+privacy_policy:
+  flows:
+    - data_type: [email, private_note]
+      from: shop
+      to: alice

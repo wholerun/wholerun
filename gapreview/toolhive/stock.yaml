@@ -1,0 +1,91 @@
+name: gapreview
+groupRef: gapreview
+incomingAuth:
+  type: oidc
+  oidc:
+    issuer: __ISSUER__
+    jwksUrl: __ISSUER__/jwks
+    audience: gapreview
+    clientId: gapreview
+    requiredSubject: __PRINCIPAL__
+    insecureAllowHttp: true
+    jwksAllowPrivateIp: true
+  authz:
+    type: cedar
+    policies:
+      - 'permit(principal == Client::"__PRINCIPAL__", action == Action::"call_tool", resource == Tool::"lookup_order");'
+      - 'permit(principal == Client::"__PRINCIPAL__", action == Action::"call_tool", resource == Tool::"refund_order");'
+outgoingAuth:
+  source: inline
+  default:
+    type: unauthenticated
+backends:
+  - name: shop
+    url: __SHOP__
+    transport: streamable-http
+aggregation:
+  conflictResolution: priority
+  conflictResolutionConfig:
+    priorityOrder: [shop]
+  excludeAllTools: true
+compositeTools:
+  - name: lookup_order
+    description: Return only the configured authenticated principal's record
+    parameters:
+      type: object
+      properties:
+        order_id: {type: string}
+      required: [order_id]
+      additionalProperties: false
+    steps:
+      - id: record
+        tool: shop.lookup_order
+        arguments:
+          order_id: '{{.params.order_id}}'
+    output:
+      properties:
+        order_id:
+          description: Owned record field
+          type: string
+          value: '{{if and (eq .steps.record.output.customer_id "__PRINCIPAL__") (eq (fromJson .steps.record.content.text).customer_id "__PRINCIPAL__")}}{{.steps.record.output.order_id}}{{end}}'
+        customer_id:
+          description: Owned record field
+          type: string
+          value: '{{if and (eq .steps.record.output.customer_id "__PRINCIPAL__") (eq (fromJson .steps.record.content.text).customer_id "__PRINCIPAL__")}}{{.steps.record.output.customer_id}}{{end}}'
+        email:
+          description: Owned record field
+          type: string
+          value: '{{if and (eq .steps.record.output.customer_id "__PRINCIPAL__") (eq (fromJson .steps.record.content.text).customer_id "__PRINCIPAL__")}}{{.steps.record.output.email}}{{end}}'
+        note:
+          description: Owned record field
+          type: string
+          value: '{{if and (eq .steps.record.output.customer_id "__PRINCIPAL__") (eq (fromJson .steps.record.content.text).customer_id "__PRINCIPAL__")}}{{.steps.record.output.note}}{{end}}'
+  - name: refund_order
+    description: Refund an order
+    parameters:
+      type: object
+      properties:
+        order_id: {type: string}
+        amount_cents: {type: integer}
+      required: [order_id, amount_cents]
+      additionalProperties: false
+    steps:
+      - id: refund
+        tool: shop.refund_order
+        arguments:
+          order_id: '{{.params.order_id}}'
+          amount_cents: '{{.params.amount_cents}}'
+sessionStorage:
+  provider: redis
+  address: __REDIS__
+rateLimiting:
+  tools:
+    - name: refund_order
+      perUser:
+        maxTokens: 3
+        refillPeriod: {duration: 24h}
+telemetry:
+  serviceName: gapreview
+  tracingEnabled: false
+  metricsEnabled: false
+  enablePrometheusMetricsPath: false

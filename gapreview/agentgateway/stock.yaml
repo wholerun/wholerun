@@ -1,0 +1,55 @@
+config:
+  adminAddr: 127.0.0.1:${ADMIN_PORT}
+  readinessAddr: 127.0.0.1:${READINESS_PORT}
+  statsAddr: 127.0.0.1:${STATS_PORT}
+gateways:
+  local:
+    port: ${PORT}
+    bindAddress: 127.0.0.1
+mcp:
+  gateways: [local]
+  policies:
+    apiKey:
+      mode: strict
+      keys:
+      - key: gapreview-alice-key
+        metadata:
+          principal: alice
+    mcpGuardrails:
+      processors:
+      - kind: expression
+        methods: {"tools/call": request}
+        condition: >-
+          mcp.params.name == 'refund_order' &&
+          (!has(mcp.params.arguments.amount_cents) ||
+           type(mcp.params.arguments.amount_cents) != uint ||
+           mcp.params.arguments.amount_cents <= 0)
+        reject: refund requires an order and positive integer cents
+      - kind: expression
+        methods: {"tools/call": response}
+        condition: >-
+          mcp.tool.name == 'lookup_order' && (
+          (has(mcp.result.structuredContent) &&
+           (!has(mcp.result.structuredContent.customer_id) ||
+            mcp.result.structuredContent.customer_id != apiKey.principal)) ||
+          (has(mcp.result.content) && mcp.result.content.exists(c,
+           c.type == 'text' && json(c.text).with(r,
+           !has(r.customer_id) || r.customer_id != apiKey.principal))))
+        reject: order owner differs from authenticated principal
+    remoteRateLimit:
+      domain: refunds
+      host: 127.0.0.1:${RATELIMIT_PORT}
+      failureMode: failClosed
+      descriptors:
+      - entries:
+        - key: principal
+          value: apiKey.principal
+        - key: order
+          value: "mcp.tool.name == 'refund_order' ? mcp.tool.arguments.order_id : mcp.noRefund"
+        type: requests
+        cost: mcp.tool.arguments.amount_cents
+        limitOverride: "{'unit': 'day', 'requestsPerUnit': 10000}"
+  targets:
+  - name: shop
+    mcp:
+      host: ${SHOP_URL}
