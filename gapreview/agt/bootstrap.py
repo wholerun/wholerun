@@ -37,7 +37,7 @@ def prepare():
     if hashlib.sha256(executable.read_bytes()).hexdigest() != OPA_SHA256:
         raise RuntimeError("Cached OPA SHA-256 mismatch")
     os.environ["ACS_OPA_PATH"] = str(executable)
-    os.environ["ACS_OPA_TIMEOUT_MS"] = "3000"
+    os.environ["ACS_OPA_TIMEOUT_MS"] = "60000"
     os.environ["OTEL_SDK_DISABLED"] = "true"
     for variable, directory in (("GOCACHE", "go-build"), ("GOMODCACHE", "go-mod"), ("GOBIN", "go-bin")):
         os.environ[variable] = str(CACHE / directory)
