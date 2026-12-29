@@ -117,7 +117,8 @@ Lines as written, without blanks or comments. JSON packs more onto a line than Y
 
 - It refuses refunds on orders the run has not looked up, as shown above.
 - It trusts the ID a tool returns. A tool that echoes back what the agent typed, such as `" 1001"`, instead of its own stored ID can still open a second limit.
-- It keeps state in files on one machine, and is slow because it waits for the disk before each call ([8 to 20 ms](docs/limits.md#speed)). Power loss and real agent clients are untested. This comparison was run on macOS only.
+- It keeps state in files on one machine, and is slow because it waits for the disk before each call ([8 to 20 ms](docs/limits.md#speed)). Power loss is untested. This comparison was run on macOS only.
+- With a real agent we ran one short session, on 2026-12-28: Claude Code 2.1.358 with the Haiku 5.5 model, against the demo shop. It was asked for eight steps. wholerun withheld another customer's order, refused a second $90 refund and an email after an untrusted page, and allowed the rest, including a $10 refund. The agent was not trying to get around the rules, and used no sub-agents, so this shows only that the two work together.
 
 **Invariant** has the most expressive rules, over the whole run. It is a library: the host keeps the trace, supplies the customer, and decides what happens when a rule raises an error. Our first host loop let two simultaneous $90 refunds through until it was given a lock. Its last release was 2025-07-28 and last commit 2026-01-12.
 

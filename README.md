@@ -134,7 +134,7 @@ The demo's settings are all five rules ([examples/settings.json](examples/settin
 
 - **Your tool server** must speak MCP over streamable HTTP. Give it a token that only wholerun holds: add `"token_env": "SHOP_TOKEN"` beside its `url`, and wholerun reads the token from that environment variable.
 - **Runs last 24 hours** unless you set `run_lifetime`, for example `"2h"`.
-- **The agent** connects to `http://127.0.0.1:8931/mcp` with the run token as a bearer token. Tool names use two underscores: `shop/refund_order` becomes `shop__refund_order`.
+- **The agent** connects to `http://127.0.0.1:8931/mcp` with the run token as a bearer token. In Claude Code, that is a server in the `--mcp-config` file: `{"mcpServers": {"wholerun": {"type": "http", "url": "http://127.0.0.1:8931/mcp", "headers": {"Authorization": "Bearer <run token>"}}}}`. Tool names use two underscores: `shop/refund_order` becomes `shop__refund_order`.
 
 | Your app, or an agent, sends | With | To |
 |---|---|---|
