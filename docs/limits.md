@@ -92,14 +92,14 @@ Some tools read names loosely, so that `amountCents` and `amountcents` are the s
 
 ## Speed
 
-Each allowed call waits for the disk, so that a crash loses nothing. That is almost all of the cost. Measured on one laptop (Apple M1, macOS 26, internal disk, 2026-12-28), which was also doing other work:
+Each allowed call waits for the disk, so that a crash loses nothing. That is almost all of the cost. Measured on one laptop (Apple M1, macOS 26, internal disk, 2026-12-28), which was also doing other work. The ranges cover six runs of each:
 
 | | |
 |---|---|
 | Calling the tool server directly | under 0.5 ms |
-| Through wholerun, a tool with no rules | about 9 ms |
-| Through wholerun, a refund with `seen` and `limit` | about 17 ms |
-| Eight agents at once | about 65 to 85 calls per second, in one run or in eight |
+| Through wholerun, a tool with no rules | 8 to 10 ms |
+| Through wholerun, a refund with `seen` and `limit` | 15 to 20 ms |
+| Eight agents at once | 65 to 90 calls per second, in one run or in eight |
 
 This is a rough guide for one machine, with a tool that does nothing. Measure your own:
 

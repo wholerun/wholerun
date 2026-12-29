@@ -117,7 +117,7 @@ Lines as written, without blanks or comments. JSON packs more onto a line than Y
 
 - It refuses refunds on orders the run has not looked up, as shown above.
 - It trusts the ID a tool returns. A tool that echoes back what the agent typed, such as `" 1001"`, instead of its own stored ID can still open a second limit.
-- It keeps state in files on one machine, and is slow because it waits for the disk before each call ([about 9 to 17 ms](docs/limits.md#speed)). Power loss and real agent clients are untested. This comparison was run on macOS only.
+- It keeps state in files on one machine, and is slow because it waits for the disk before each call ([8 to 20 ms](docs/limits.md#speed)). Power loss and real agent clients are untested. This comparison was run on macOS only.
 
 **Invariant** has the most expressive rules, over the whole run. It is a library: the host keeps the trace, supplies the customer, and decides what happens when a rule raises an error. Our first host loop let two simultaneous $90 refunds through until it was given a lock. Its last release was 2025-07-28 and last commit 2026-01-12.
 
