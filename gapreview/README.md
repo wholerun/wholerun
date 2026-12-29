@@ -5,7 +5,9 @@ There is no model. Verdicts come from client-visible data and the shop ledger,
 not from the tools' claims. Per-tool NOTES.md records setup details and limits.
 
 Requirements: uv, Go 1.21+ (it fetches a newer toolchain when needed), Python 3.12+ (uv can supply it), and macOS arm64 for the
-pinned ToolHive and OPA binaries. First use needs network access and can take
+pinned ToolHive and OPA binaries. On Linux, use --only wholerun or
+--only agentgateway; the CI workflow does that, and runs everything on macOS.
+First use needs network access and can take
 several minutes; ACS may require a Rust toolchain to build its Python package.
 Downloads, build state and uv environments stay under .cache/. No Docker,
 accounts or API keys are needed. Data and authentication keys are fake.

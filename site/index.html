@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>wholerun: rules for an AI agent's whole run</title>
+  <meta name="description" content="A small gateway that enforces rules across an AI agent's whole run, not one tool call at a time.">
+  <meta name="color-scheme" content="light dark">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <meta name="go-import" content="wholerun.dev git https://repo-address.invalid"> <!-- Placeholder: replace repo-address.invalid everywhere in site/ before release (M5). -->
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="page-header">
+    <a class="wordmark" href="/">wholerun</a>
+    <nav aria-label="Main navigation">
+      <a href="#limits">Limits</a>
+      <a href="#compare">Compare</a>
+      <a href="https://repo-address.invalid">Source</a>
+    </nav>
+  </header>
+  <main id="main">
+    <h1>Two refunds of $90 each pass a $100 limit.</h1>
+    <p class="lede">Unless something counts the whole run. wholerun is a small gateway between an AI agent and its tools. It remembers what the run has done, and refuses the call that goes too far.</p>
+
+    <figure class="ledger" aria-label="Refund calls on a shared scale from $0 to $180">
+      <div class="ledger-axis" aria-hidden="true"><span>$0</span><span>$180</span></div>
+      <div class="limit-marker"><span>$100 limit</span></div>
+      <div class="ledger-group alone">
+        <h2 id="alone">Each call checked alone</h2>
+        <ol role="list" aria-labelledby="alone">
+          <li><span class="call">Refund $90</span><span class="outcome">allowed</span><span class="track" aria-hidden="true"><span class="bar first"></span></span></li>
+          <li><span class="call">Refund $90</span><span class="outcome">allowed, $180 gone</span><span class="track" aria-hidden="true"><span class="bar second"><span class="overrun"></span></span></span></li>
+        </ol>
+      </div>
+      <div class="ledger-group whole">
+        <h2 id="whole">The whole run checked by wholerun</h2>
+        <ol role="list" aria-labelledby="whole">
+          <li><span class="call">Refund $90</span><span class="outcome">allowed</span><span class="track" aria-hidden="true"><span class="bar first"></span></span></li>
+          <li><span class="call">Refund $90</span><span class="outcome">refused</span><span class="track" aria-hidden="true"><span class="bar second refused"></span></span></li>
+          <li><span class="call">Refund $10</span><span class="outcome">allowed, exactly $100</span><span class="track" aria-hidden="true"><span class="bar final"></span></span></li>
+        </ol>
+      </div>
+    </figure>
+    <section class="replies" aria-labelledby="replies">
+      <h2 id="replies">What the agent gets back</h2>
+      <p>These are the real replies from the quickstart, with a run started for Alice.</p>
+      <dl>
+        <dt>Look up Bob's order</dt><dd><code>No record available.</code></dd>
+        <dt>Refund $90 on Alice's</dt><dd><code>{"refunded_cents":9000,"total_cents":9000}</code></dd>
+        <dt>Refund $90 again</dt><dd><code>Refused: the limit for this run would be exceeded.</code></dd>
+        <dt>Refund $10</dt><dd><code>{"refunded_cents":1000,"total_cents":10000}</code></dd>
+      </dl>
+    </section>
+    <p class="next-links"><a href="https://repo-address.invalid#quickstart">Try it in the quickstart</a><a href="#limits">Know its limits first</a></p>
+
+    <section aria-labelledby="rules">
+      <h2 id="rules">Five rules</h2>
+      <dl>
+        <dt>Own records only</dt><dd>An agent working for Alice never receives Bob's record.</dd>
+        <dt>Limits on totals</dt><dd>Refunds on one order stop at $100, however they are split.</dd>
+        <dt>Sub-agents get less</dt><dd>A sub-agent has no tool that its parent lacks, and shares the parent's limits.</dd>
+        <dt>Taint</dt><dd>After any agent in the run reads an untrusted page, none of them can send email.</dd>
+        <dt>Seen first</dt><dd>A refund needs an order that this run was already shown.</dd>
+      </dl>
+      <p>A tool that is not in the settings file is denied.</p>
+    </section>
+
+    <section aria-labelledby="settings">
+      <h2 id="settings">All five, in one file</h2>
+      <p>One program and this file. No database and no other services. Your app starts each run and says who it is for. The agent only gets a token for that run.</p>
+      <pre tabindex="0" role="region" aria-label="Example settings file"><code>{
+  "listen": "127.0.0.1:8931",
+  "state": "state",
+  "servers": {"shop": {"url": "http://127.0.0.1:9000/mcp"}},
+  "tools": {
+    "shop/lookup_order": {"owner": "/customer_id", "remember": {"order": "/order_id"}},
+    "shop/refund_order": {
+      "seen": {"/order_id": "order"},
+      "limit": {"sum": "/amount_cents", "per": "/order_id", "max": 10000}
+    },
+    "shop/read_page": {"taints": true},
+    "shop/send_email": {"untainted_only": true}
+  }
+}
+</code></pre>
+    </section>
+
+    <section aria-labelledby="compare">
+      <h2 id="compare">You may not need it</h2>
+      <p><a href="https://github.com/agentgateway/agentgateway">agentgateway</a> can enforce all five rules with configuration alone, and it does far more. If you already run it, use that. We wrote down <a href="https://repo-address.invalid/blob/main/RECIPE.md">how</a>.</p>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="Comparison results">
+        <table>
+          <caption>What we measured on 28 December 2026. We set up both tools ourselves.</caption>
+          <thead><tr><td></td><th scope="col">wholerun</th><th scope="col">agentgateway v1.8.1</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Test cases passed, of 12</th><td>9</td><td>12</td></tr>
+            <tr><th scope="row">Settings for all five rules</th><td>14 lines</td><td>94 lines</td></tr>
+            <tr><th scope="row">The same, written out in full</th><td>33 lines</td><td>148 lines</td></tr>
+            <tr><th scope="row">Extra services</th><td>None</td><td>Envoy ratelimit and a Redis-compatible store</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Three of wholerun's nine are cases we added after it failed the original versions. The <a href="https://repo-address.invalid/blob/main/docs/comparison.md">comparison</a> explains the failures, and where agentgateway is better: scale, authentication, transports, maturity, and support.</p>
+    </section>
+
+    <section aria-labelledby="limits">
+      <h2 id="limits">Know these limits first</h2>
+      <ul class="limits">
+        <li>New and unreviewed. Nobody but us has used it, and nobody outside the project has checked it.</li>
+        <li>One machine only. It accepts connections from the same computer, over plain HTTP.</li>
+        <li>The agent must have no other way to the tools. If it can reach them directly, the rules do not hold.</li>
+        <li>It trusts what your tools return: whose record it is, and what its ID is.</li>
+        <li>A limit per order needs a lookup first. Refunds on orders the run was never shown are refused, even legitimate ones.</li>
+        <li>It does not detect prompt injection. It limits what an agent can do after one works.</li>
+      </ul>
+      <p><a href="https://repo-address.invalid/blob/main/docs/limits.md">Threat model and all limits</a></p>
+    </section>
+
+    <section aria-labelledby="try">
+      <h2 id="try">Try it</h2>
+      <p>The quickstart runs a demo shop on your own computer. You need Go and curl. No accounts or keys.</p>
+      <ul class="links">
+        <li><a href="https://repo-address.invalid#quickstart">Open the quickstart</a></li>
+        <li><a href="https://repo-address.invalid/blob/main/docs/attacks.md">Attacks we tried</a></li>
+        <li><a href="https://repo-address.invalid/blob/main/docs/audit-format.md">The audit log</a></li>
+        <li><a href="https://repo-address.invalid/blob/main/RESULTS.md">Full test results</a></li>
+      </ul>
+    </section>
+  </main>
+  <footer><p>Apache-2.0. AI tools wrote most of the code, under Michael Chau's direction. Not affiliated with the tools it is compared with.</p></footer>
+</body>
+</html>

@@ -34,7 +34,7 @@ All of them, with the reasons: [Threat model and limits](docs/limits.md).
 
 You need Go 1.21 or newer (it fetches the version it needs) and `curl`, on macOS or Linux. Everything stays on your computer. No accounts or keys.
 
-**1. Build and start.** Run this in the folder of this repo. It starts a small demo shop that enforces nothing, and wholerun in front of it.
+**1. Build and start.** Run this in the folder of this repo. It starts a small demo shop that enforces nothing, and wholerun in front of it. The first build downloads Go packages, and Go itself if yours is older, so it can take a couple of minutes.
 
 <!-- quickstart -->
 ```sh
@@ -43,11 +43,11 @@ export WHOLERUN_START_KEY=$(openssl rand -hex 32)
 
 ./bin/shop &
 SHOP=$!
-until curl -s -o /dev/null 127.0.0.1:9000; do sleep 0.2; done
+curl -s --retry 30 --retry-delay 1 --retry-connrefused 127.0.0.1:9000 >/dev/null || echo "The shop did not start."
 
 ./bin/wholerun examples/settings.json &
 WHOLERUN=$!
-until curl -s -o /dev/null 127.0.0.1:8931; do sleep 0.2; done
+curl -s --retry 30 --retry-delay 1 --retry-connrefused 127.0.0.1:8931 >/dev/null || echo "wholerun did not start."
 ```
 
 It warns that the shop has no token. That is expected here: the demo shop accepts anyone. If port 9000 or 8931 is already in use, stop the program that uses it first.
@@ -158,7 +158,7 @@ go test -race ./...           # wholerun
 ./gapreview/run.sh --probes   # the comparison; needs uv, and downloads the other tools
 ```
 
-Some of the comparison's pinned programs are for macOS on Apple silicon only: see [gapreview/README.md](gapreview/README.md).
+We run these on a Mac. The Go tests also ran once on Linux (arm64, in Docker), at commit `3aa8da2`: every test passed except one time limit, which we have since removed. The [CI workflow](.github/workflows/test.yml) has not run yet. Some of the comparison's pinned programs are for macOS on Apple silicon only: see [gapreview/README.md](gapreview/README.md).
 
 AI tools wrote most of the code in this repo, under Michael Chau's direction. This project is not affiliated with any of the tools it is compared with.
 

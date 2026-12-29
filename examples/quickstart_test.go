@@ -133,6 +133,20 @@ func runQuickstart(t *testing.T, readme string) {
 	if err := quickstartOutcomes(output.String()); err != nil {
 		t.Fatal(err)
 	}
+	// The site shows these replies as real, so they must be.
+	site, err := os.ReadFile("../site/index.html")
+	if err != nil {
+		t.Fatal("cannot read the site")
+	}
+	replies := regexp.MustCompile(`<dd><code>(.*?)</code></dd>`).FindAllSubmatch(site, -1)
+	if len(replies) != 4 {
+		t.Fatalf("the site shows %d replies, not 4", len(replies))
+	}
+	for _, reply := range replies {
+		if !bytes.Contains(output.Bytes(), reply[1]) {
+			t.Errorf("the site shows a reply that the quickstart did not give: %s", reply[1])
+		}
+	}
 }
 
 type toolResult struct {

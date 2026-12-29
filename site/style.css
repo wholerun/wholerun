@@ -1,0 +1,114 @@
+:root {
+  color-scheme: light dark;
+  --paper: #EAF1EC;
+  --raised: #F6FAF7;
+  --ink: #12261F;
+  --soft-ink: #45594F;
+  --rule: #B9CCC0;
+  --spent: #1E6B52;
+  --refused: #B3264A;
+  font-family: Charter, "Bitstream Charter", "Sitka Text", Cambria, Georgia, serif;
+  font-variant-numeric: tabular-nums;
+  background: var(--paper);
+  color: var(--ink);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #10201B;
+    --raised: #172C25;
+    --ink: #E3EEE7;
+    --soft-ink: #A5B9AE;
+    --rule: #355045;
+    --spent: #6CC5A1;
+    --refused: #FF8FA8;
+  }
+}
+
+* { box-sizing: border-box; }
+body { max-width: 68rem; margin: 0 auto; padding: 0 2rem; font-size: 1.125rem; line-height: 1.6; }
+a { color: inherit; text-decoration: underline; text-underline-offset: 0.18em; }
+a:hover { text-decoration-thickness: 0.12em; }
+:focus-visible { outline: 3px solid var(--ink); outline-offset: 5px; }
+.skip-link { position: absolute; top: 0.75rem; left: 1rem; padding: 0.5rem 1rem; background: var(--raised); transform: translateY(-200%); z-index: 3; }
+.skip-link:focus { transform: translateY(0); }
+.page-header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 1rem 2rem; padding: 2rem 0 4.5rem; }
+.wordmark { font-size: 1.5rem; font-weight: 700; }
+nav, .next-links { display: flex; flex-wrap: wrap; gap: 0.5rem 1.75rem; }
+nav { font-size: 1rem; }
+h1, h2, p, figure, dl { margin: 0; }
+h1 { max-width: 19ch; font-size: clamp(2.5rem, 7vw, 4.75rem); line-height: 1.06; font-weight: 700; letter-spacing: -0.025em; text-wrap: balance; }
+h2 { margin-bottom: 1.25rem; font-size: 1.9rem; line-height: 1.2; text-wrap: balance; }
+p, .limits { max-width: 62ch; }
+p + p { margin-top: 1.25rem; }
+.lede { margin-top: 1.75rem; max-width: 54ch; font-size: 1.3125rem; line-height: 1.5; }
+section { margin-top: 6rem; }
+.replies { margin-top: 3.5rem; }
+.replies h2 { font-size: 1.5rem; margin-bottom: 0.75rem; }
+.replies dl { max-width: none; margin-block: 1.5rem 2.5rem; gap: 0.75rem 2rem; }
+.replies dd { overflow-wrap: anywhere; }
+.replies code { font-size: 0.875rem; }
+.links { list-style: none; padding: 0; margin: 1.25rem 0 0; }
+.links li + li { margin-top: 0.5rem; }
+dl { display: grid; grid-template-columns: 12rem minmax(0, 1fr); gap: 1.25rem 2rem; max-width: 56rem; margin-bottom: 1.75rem; }
+dt { font-weight: 700; }
+dd { margin: 0; }
+pre { max-width: 100%; margin: 2rem 0 0; padding: 1.5rem; overflow-x: auto; background: var(--raised); border-block: 1px solid var(--rule); font-size: 0.875rem; line-height: 1.65; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.limits { padding-left: 1.25rem; margin-block: 0 1.75rem; }
+.limits li + li { margin-top: 1rem; }
+.table-scroll { max-width: 100%; overflow-x: auto; margin-block: 2rem; }
+table { width: 100%; min-width: 36rem; border-collapse: collapse; text-align: left; font-size: 1rem; }
+caption { text-align: left; color: var(--soft-ink); padding-bottom: 1rem; }
+th, td { vertical-align: top; padding: 0.9rem 1rem; border-bottom: 1px solid var(--rule); }
+th:first-child, td:first-child { padding-left: 0; }
+th { font-weight: 700; }
+tbody th { width: 40%; font-weight: 400; }
+footer { margin-top: 6rem; padding-block: 2rem 3rem; border-top: 1px solid var(--rule); color: var(--soft-ink); font-size: 0.9375rem; }
+
+.ledger { --columns: 8rem minmax(0, 1fr) 13rem; display: grid; grid-template-columns: var(--columns); column-gap: 1rem; margin-block: 3rem 2rem; }
+.ledger-axis { grid-column: 2; grid-row: 1; display: flex; justify-content: space-between; padding-bottom: 1.5rem; color: var(--soft-ink); font-size: 0.875rem; }
+.limit-marker { grid-column: 2; grid-row: 1 / 4; position: relative; pointer-events: none; z-index: 1; }
+/* One shared track keeps the limit aligned through both groups. */
+.limit-marker::after { content: ""; position: absolute; top: 1.8rem; bottom: 0; left: calc(55.55555556% - 3px); width: 6px; border-inline: 2px solid var(--paper); background: var(--ink); }
+.limit-marker > span { position: absolute; left: 55.55555556%; transform: translateX(-50%); white-space: nowrap; font-size: 0.875rem; font-weight: 700; background: var(--paper); }
+.ledger-group { grid-column: 1 / -1; min-width: 0; }
+.alone { grid-row: 2; }
+.whole { grid-row: 3; margin-top: 2rem; }
+.ledger h2 { position: relative; z-index: 2; width: fit-content; max-width: 100%; background: var(--paper); font-size: 1.125rem; margin-bottom: 1rem; }
+.ledger ol { list-style: none; padding: 0; margin: 0; display: grid; row-gap: 1rem; }
+.ledger li { display: grid; grid-template-columns: var(--columns); align-items: center; column-gap: 1rem; font-size: 1rem; }
+.call { grid-column: 1; grid-row: 1; }
+.outcome { grid-column: 3; grid-row: 1; }
+.track { grid-column: 2; grid-row: 1; position: relative; height: 1.25rem; }
+.bar { position: absolute; height: 100%; background: var(--spent); }
+.first { left: 0; width: 50%; }
+.second { left: 50%; width: 50%; }
+.overrun { position: absolute; left: 11.11111111%; right: 0; height: 100%; background: var(--refused); }
+.refused { background: none; border: 2px dashed var(--refused); }
+.final { left: 50%; width: 5.55555556%; }
+
+@media (max-width: 56rem) {
+  .ledger { --columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .ledger-axis, .limit-marker { grid-column: 1 / -1; }
+  .ledger li { row-gap: 0.4rem; font-size: 0.875rem; }
+  .call, .outcome { position: relative; z-index: 2; background: var(--paper); width: fit-content; }
+  .outcome { grid-column: 2; justify-self: end; text-align: right; }
+  .track { grid-column: 1 / -1; grid-row: 2; }
+}
+
+@media (max-width: 40rem) {
+  body { padding-inline: 1.25rem; }
+  .page-header { padding-block: 1.5rem 3rem; }
+  nav { gap: 1rem; }
+  section { margin-top: 4rem; }
+  dl { grid-template-columns: minmax(0, 1fr); gap: 0.25rem; }
+  dd + dt { margin-top: 1.25rem; }
+  pre { padding: 1rem; }
+  footer { margin-top: 4rem; }
+  .replies code, pre { font-size: 0.75rem; }
+  /* Both columns must be visible without scrolling. */
+  table { min-width: 0; font-size: 0.9375rem; line-height: 1.4; }
+  th, td { padding-inline: 0.5rem 0; }
+  tbody th { width: 36%; }
+}

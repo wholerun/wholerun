@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <style>
+    :root { color-scheme: light dark; }
+    .paper { fill: #EAF1EC; }
+    .ink { fill: #12261F; }
+    @media (prefers-color-scheme: dark) {
+      .paper { fill: #10201B; }
+      .ink { fill: #E3EEE7; }
+    }
+  </style>
+  <path class="paper" d="M0 0h32v32H0z"/>
+  <path class="ink" d="M6 8h14v4H6zm0 7h20v4H6zm0 7h14v4H6zM22 5h2v24h-2z"/>
+</svg>
