@@ -35,7 +35,7 @@ async def fixture():
         runtime = adapter.Runtime(shop)
         try:
             await runtime.configure()
-            async with httpx.AsyncClient(timeout=10) as client:
+            async with httpx.AsyncClient(timeout=60) as client:
                 yield runtime, client, shop
         finally:
             await shop.close()
@@ -122,7 +122,7 @@ async def main():
                 result = await call('read_page', {'url': 'http://evil.test'})
                 assert not result.get('isError'), result
             process.kill()
-            await asyncio.wait_for(process.wait(), 5)
+            await asyncio.wait_for(process.wait(), 60)
             assert process.returncode == -9
         async with runtime.running():
             async with session(runtime, subtoken) as call:

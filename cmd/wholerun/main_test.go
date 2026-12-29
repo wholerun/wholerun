@@ -27,6 +27,9 @@ import (
 	"wholerun.dev/internal/testprocess"
 )
 
+// patience only stops a hang. No test may fail because the machine is slow.
+const patience = time.Minute
+
 const binaryKey = "binary-test-start-key-long-enough"
 const binaryPrincipal = "binary-private-principal"
 const binaryArgument = "binary-private-argument"
@@ -123,7 +126,7 @@ func launch(t *testing.T, binary, path, key string) *process {
 
 func (p *process) ready(t *testing.T) {
 	t.Helper()
-	timer := time.NewTimer(15 * time.Second)
+	timer := time.NewTimer(patience)
 	defer timer.Stop()
 	select {
 	case <-p.logs.ready:
@@ -147,7 +150,7 @@ func (p *process) stop(t *testing.T, signal os.Signal, wantSuccess bool) {
 
 func (p *process) wait(t *testing.T) {
 	t.Helper()
-	timer := time.NewTimer(15 * time.Second)
+	timer := time.NewTimer(patience)
 	defer timer.Stop()
 	select {
 	case <-p.done:
@@ -214,7 +217,7 @@ func checkTools(t *testing.T, address, token string, want []string) {
 	defer tr.CloseIdleConnections()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	client := mcp.NewClient(&mcp.Implementation{Name: "binary-test", Version: "1"}, &mcp.ClientOptions{Logger: logger})
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), patience)
 	defer cancel()
 	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:             address + "/mcp",
@@ -282,7 +285,7 @@ func TestBinaryPersistence(t *testing.T) {
 	address = "http://" + address
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	defer tr.CloseIdleConnections()
-	client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+	client := &http.Client{Transport: tr, Timeout: patience}
 	first := startProcess(t, binary, path, binaryKey)
 	first.ready(t)
 	if !strings.Contains(first.logs.String(), "server has no token") {

@@ -37,7 +37,7 @@ def free_port():
 
 
 async def ready(process, port):
-    async with asyncio.timeout(15):
+    async with asyncio.timeout(60):
         while True:
             if process.returncode is not None:
                 raise RuntimeError(f"ToolHive service exited {process.returncode}; see stderr")
@@ -57,7 +57,7 @@ async def stop(process):
             await asyncio.wait_for(process.wait(), 3)
         except TimeoutError:
             process.kill()
-            await asyncio.wait_for(process.wait(), 3)
+            await asyncio.wait_for(process.wait(), 60)
     assert process.returncode is not None
 
 
@@ -110,6 +110,6 @@ async def open(setup, case, shop):
             await stop(process)
         await asyncio.to_thread(server.shutdown)
         server.server_close()
-        thread.join(timeout=3)
+        thread.join(timeout=60)
         if thread.is_alive():
             raise RuntimeError("JWKS fixture did not stop")

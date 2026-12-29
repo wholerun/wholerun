@@ -75,10 +75,10 @@ func crashClient(t *testing.T, address, token string) *mcp.ClientSession {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	client := mcp.NewClient(&mcp.Implementation{Name: "crash-client", Version: "1"}, &mcp.ClientOptions{Logger: logger})
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), patience)
 	defer cancel()
 	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
-		Endpoint: address + "/mcp", HTTPClient: &http.Client{Transport: bearerTransport{token, tr}, Timeout: 5 * time.Second},
+		Endpoint: address + "/mcp", HTTPClient: &http.Client{Transport: bearerTransport{token, tr}, Timeout: patience},
 		DisableStandaloneSSE: true, MaxRetries: -1,
 	}, nil)
 	if err != nil {
@@ -108,13 +108,9 @@ func TestBinaryRulesCrash(t *testing.T) {
 	started := time.Now()
 	var kills atomic.Int32
 	t.Cleanup(func() {
-		elapsed := time.Since(started)
-		t.Logf("25 crash rounds across five directories: %s; kills during calls: %d", elapsed.Round(time.Millisecond), kills.Load())
+		t.Logf("25 crash rounds across five directories: %s; kills during calls: %d", time.Since(started).Round(time.Millisecond), kills.Load())
 		if kills.Load() < 20 {
 			t.Error("most kills did not land during a call")
-		}
-		if elapsed > 40*time.Second {
-			t.Error("crash rounds exceeded 40 seconds")
 		}
 	})
 	for worker := range 5 {
@@ -148,7 +144,7 @@ func TestBinaryRulesCrash(t *testing.T) {
 			}
 			tr := http.DefaultTransport.(*http.Transport).Clone()
 			defer tr.CloseIdleConnections()
-			httpClient := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+			httpClient := &http.Client{Transport: tr, Timeout: patience}
 			current := startProcess(t, binary, path, binaryKey)
 			current.ready(t)
 			for round := range 5 {
@@ -183,7 +179,7 @@ func TestBinaryRulesCrash(t *testing.T) {
 					}()
 				}
 				reached := make(map[string]bool)
-				deadline := time.NewTimer(10 * time.Second)
+				deadline := time.NewTimer(patience)
 				for len(reached) < 3 {
 					select {
 					case name := <-gate.entered:

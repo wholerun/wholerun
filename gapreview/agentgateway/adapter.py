@@ -42,7 +42,7 @@ async def process(args, ready_port, log, env=None):
         child = await asyncio.create_subprocess_exec(*map(str, args), env=env, stdout=output, stderr=output)
         STARTED.append(child)
         try:
-            async with asyncio.timeout(15):
+            async with asyncio.timeout(60):
                 while True:
                     if child.returncode is not None:
                         raise RuntimeError(f'{args[0]} exited {child.returncode}: {log.read_text()[-4000:]}')
@@ -61,7 +61,7 @@ async def process(args, ready_port, log, env=None):
                     await asyncio.wait_for(child.wait(), 3)
                 except TimeoutError:
                     child.kill()
-                    await asyncio.wait_for(child.wait(), 3)
+                    await asyncio.wait_for(child.wait(), 60)
 
 
 def blocked(result):

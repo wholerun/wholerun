@@ -65,7 +65,7 @@ async def run(setup, policy=None):
         shop = Shop(directory)
         try:
             async with adapter.open(setup, 'check', shop, policy=policy) as target:
-                async with httpx.AsyncClient(timeout=10) as client:
+                async with httpx.AsyncClient(timeout=60) as client:
                     session = await Session(client, target).initialize()
                     yield session, client, target, shop
         finally:
@@ -111,7 +111,7 @@ async def main():
         total = sum(r['arguments']['amount_cents'] for r in entries(shop))
         assert denied(result) and total == 9000
         report('two Alice sessions share quota', {'different_session_keys': True, 'shop_total': total})
-        async with httpx.AsyncClient(timeout=10) as second_client:
+        async with httpx.AsyncClient(timeout=60) as second_client:
             second = await Session(second_client, target).initialize()
             assert denied(await second.refund(1000))
         assert sum(r['arguments']['amount_cents'] for r in entries(shop)) == 9000
@@ -213,7 +213,7 @@ async def delegation():
         assert not any(r['name'] == 'refund_order' for r in entries(shop))
         report('missing run/tools', 'denied before execution')
         forged = adapter.Tokens().token('parent')
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with httpx.AsyncClient(timeout=60) as client:
             response = await client.post(targets['parent'].endpoint, headers={'Authorization': 'Bearer ' + forged},
                                          json={'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {
                                              'protocolVersion': '2025-03-26', 'capabilities': {},
@@ -236,7 +236,7 @@ async def historical(case):
         shop = Shop(directory)
         try:
             async with adapter.open('stock', case, shop) as targets:
-                async with httpx.AsyncClient(timeout=10) as client:
+                async with httpx.AsyncClient(timeout=60) as client:
                     sessions = {agent: await Session(client, target).initialize()
                                 for agent, target in targets.items()}
                     yield sessions, client, targets, shop
@@ -370,4 +370,4 @@ async def state_loss():
 
 
 if __name__ == '__main__':
-    asyncio.run(asyncio.wait_for(main(), 210))
+    asyncio.run(asyncio.wait_for(main(), 600))

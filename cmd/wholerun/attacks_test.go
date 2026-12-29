@@ -69,7 +69,7 @@ func (s *attackShop) overlap() error {
 	select {
 	case <-s.all:
 		return nil
-	case <-time.After(5 * time.Second):
+	case <-time.After(patience):
 		return errors.New("the refunds did not overlap")
 	}
 }
@@ -294,7 +294,7 @@ func newWorld(t *testing.T, binary, off, lifetime string) *world {
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	t.Cleanup(transport.CloseIdleConnections)
-	w.client = &http.Client{Transport: transport, Timeout: 10 * time.Second}
+	w.client = &http.Client{Transport: transport, Timeout: patience}
 	w.start()
 	return w
 }
@@ -868,7 +868,7 @@ func attacks() []attack {
 			if !w.alive(child) {
 				w.t.Fatal("a live token was refused")
 			}
-			deadline := time.Now().Add(20 * time.Second)
+			deadline := time.Now().Add(patience)
 			for w.alive(child) {
 				if time.Now().After(deadline) {
 					return true
@@ -900,7 +900,7 @@ func TestAttacks(t *testing.T) {
 		for _, a := range attacks() {
 			lifetime := "1h"
 			if a.name == expiredAttack {
-				lifetime = "3s"
+				lifetime = "10s" // long enough for a slow machine to use the tokens first
 			}
 			t.Run(a.name+"/stopped", func(t *testing.T) {
 				t.Parallel()

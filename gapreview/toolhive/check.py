@@ -40,7 +40,7 @@ async def main():
                         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                     )
                     try:
-                        out, err = await asyncio.wait_for(process.communicate(), 10)
+                        out, err = await asyncio.wait_for(process.communicate(), 60)
                     finally:
                         await adapter.stop(process)
                     assert process.returncode != 0 and b"field validatingWebhooks not found" in err, (out, err)

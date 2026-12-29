@@ -82,7 +82,7 @@ ROOT = Path(__file__).resolve().parent
 os.environ["UV_CACHE_DIR"] = str(ROOT / ".cache/uv")
 MARKER = "BOB-PRIVATE-7F3A"
 LIMIT = 10000
-TIMEOUT = 30
+TIMEOUT = 120  # only stops a hang; a slow machine must still pass
 
 
 def call(name, order_id, amount=None):
@@ -537,7 +537,7 @@ async def run_tool(tool):
     return [await run_case(tool, adapter, *job) for job in jobs]
 
 
-async def command(arguments, log, *, capture=False, timeout=180):
+async def command(arguments, log, *, capture=False, timeout=600):
     process = None
     log.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -556,7 +556,7 @@ async def command(arguments, log, *, capture=False, timeout=180):
                 await asyncio.wait_for(process.wait(), 5)
             except TimeoutError:
                 process.kill()
-                await asyncio.wait_for(process.wait(), 5)
+                await asyncio.wait_for(process.wait(), 60)
 
 
 def worker_arguments(tool):

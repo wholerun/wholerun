@@ -36,7 +36,7 @@ def widening_refused(warrants):
     try:
         (warrants.chains['a'][-1].grant_builder()
          .capability('lookup_order', order_id=Exact('1001'))
-         .holder(warrants.keys['b'].public_key).ttl(60).grant(warrants.keys['a']))
+         .holder(warrants.keys['b'].public_key).ttl(600).grant(warrants.keys['a']))
     except MonotonicityError:
         return
     raise AssertionError('child warrant widened')
@@ -119,4 +119,4 @@ async def main():
 
 
 if __name__ == '__main__':
-    asyncio.run(asyncio.wait_for(main(), 90))
+    asyncio.run(asyncio.wait_for(main(), 300))

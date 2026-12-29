@@ -218,7 +218,7 @@ func newShopFixture(t *testing.T, lifetime time.Duration, hook func(context.Cont
 		t.Fatal(err)
 	}
 	f.http = httptest.NewServer(f.gateway)
-	f.http.Client().Timeout = 5 * time.Second
+	f.http.Client().Timeout = time.Minute
 	t.Cleanup(f.gateway.Close)
 	t.Cleanup(f.http.Close)
 	return f
@@ -318,7 +318,7 @@ func (f *fixture) client(t *testing.T, token string) *mcp.ClientSession {
 	t.Helper()
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1"}, &mcp.ClientOptions{Logger: quiet})
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:             f.http.URL + "/mcp",
@@ -663,7 +663,7 @@ func TestExpiredToken(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t, 20*time.Millisecond, nil)
 	root := f.start(t, "shop/refund")
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for time.Now().Before(root.Expires) {
 		if time.Now().After(deadline) {
 			t.Fatal("expiry deadline exceeded")
@@ -864,7 +864,7 @@ func TestGoroutinesClose(t *testing.T) {
 			}
 		})
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for runtime.NumGoroutine() > before {
 		if time.Now().After(deadline) {
 			buf := make([]byte, 1<<20)

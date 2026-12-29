@@ -81,7 +81,7 @@ async def open(setup, case, shop, *, warrants=None):
         process = await asyncio.create_subprocess_exec(*args, stdout=log, stderr=log, cwd=shop.directory)
         STARTED.append(process)
         try:
-            async with asyncio.timeout(15):
+            async with asyncio.timeout(60):
                 while True:
                     if process.returncode is not None:
                         raise RuntimeError((shop.directory / 'gateway.log').read_text()[-4000:])
@@ -105,4 +105,4 @@ async def open(setup, case, shop, *, warrants=None):
                     await asyncio.wait_for(process.wait(), 3)
                 except TimeoutError:
                     process.kill()
-                    await asyncio.wait_for(process.wait(), 3)
+                    await asyncio.wait_for(process.wait(), 60)

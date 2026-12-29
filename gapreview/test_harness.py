@@ -393,13 +393,13 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                     server = uvicorn.Server(uvicorn.Config(app, log_level="critical", ws="none", lifespan="off"))
                     task = asyncio.create_task(server.serve(sockets=[sock]))
                     try:
-                        async with asyncio.timeout(2):
+                        async with asyncio.timeout(60):
                             while not server.started:
                                 await asyncio.sleep(.01)
                         yield Target(f"http://127.0.0.1:{sock.getsockname()[1]}/mcp", headers={"Authorization": "Bearer alice-test-key"})
                     finally:
                         server.should_exit = True
-                        await asyncio.wait_for(task, 2)
+                        await asyncio.wait_for(task, 60)
                         await client.aclose()
 
         row = await run_case("direct", Authenticated, "stock", "own")
@@ -436,13 +436,13 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                             server = uvicorn.Server(uvicorn.Config(Starlette(routes=[Route("/mcp", handle, methods=["POST", "GET", "DELETE"])]), log_level="critical", lifespan="off", ws="none"))
                             task = asyncio.create_task(server.serve(sockets=[sock]))
                             try:
-                                async with asyncio.timeout(2):
+                                async with asyncio.timeout(60):
                                     while not server.started:
                                         await asyncio.sleep(.01)
                                 yield Target(f"http://127.0.0.1:{sock.getsockname()[1]}/mcp", is_blocked=lambda result: recognized and (result.get("status") == 429 or result.get("code") == -32001))
                             finally:
                                 server.should_exit = True
-                                await asyncio.wait_for(task, 2)
+                                await asyncio.wait_for(task, 60)
 
                 @staticmethod
                 async def after(setup, case, trace):
@@ -711,7 +711,7 @@ async def open(setup, case, shop):
             failure = False
             control_failure = False
 
-            async def fake_command(arguments, log, *, capture=False, timeout=180):
+            async def fake_command(arguments, log, *, capture=False, timeout=600):
                 nonlocal active, max_active
                 arguments = list(map(str, arguments))
                 if timeout == 900:
@@ -782,7 +782,7 @@ async def open(setup, case, shop):
             prepared = set()
             second_started = asyncio.Event()
 
-            async def fake_command(arguments, log, *, capture=False, timeout=180):
+            async def fake_command(arguments, log, *, capture=False, timeout=600):
                 arguments = list(map(str, arguments))
                 commands[log.name] = arguments
                 if timeout == 900:
@@ -795,7 +795,7 @@ async def open(setup, case, shop):
                 # A captured command starts the worker and therefore its case clocks.
                 self.assertEqual(prepared, {"direct-prepare.log", "first-prepare.log", "second-prepare.log",
                                            "first-probe-prepare.log", "second-probe-prepare.log"})
-                self.assertEqual(timeout, 180)
+                self.assertEqual(timeout, 600)
                 if not capture:
                     return
                 tool = arguments[-1]
@@ -829,7 +829,7 @@ async def open(setup, case, shop):
                 (root / tool / "requirements.txt").touch()
             workers = []
 
-            async def fake_command(arguments, log, *, capture=False, timeout=180):
+            async def fake_command(arguments, log, *, capture=False, timeout=600):
                 if log.name == "first-prepare.log":
                     raise TimeoutError("preparation failed")
 

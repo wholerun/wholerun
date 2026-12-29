@@ -88,7 +88,7 @@ class Runtime:
                 str(BINARY), str(self.config), stdout=output, stderr=output,
                 env={**os.environ, 'WHOLERUN_START_KEY': self.key})
             try:
-                async with asyncio.timeout(15):
+                async with asyncio.timeout(60):
                     while True:
                         if process.returncode is not None:
                             raise RuntimeError(f'gateway exited {process.returncode}: {log.read_text()[-4000:]}')
@@ -107,7 +107,7 @@ class Runtime:
                         await asyncio.wait_for(process.wait(), 3)
                     except TimeoutError:
                         process.kill()
-                        await asyncio.wait_for(process.wait(), 3)
+                        await asyncio.wait_for(process.wait(), 60)
 
     def target(self, token):
         return Target(self.url + '/mcp', headers={'Authorization': 'Bearer ' + token}, is_blocked=blocked)
@@ -125,7 +125,7 @@ async def mapped(target):
 async def open(setup, case, shop):
     runtime = Runtime(shop)
     await runtime.configure()
-    async with runtime.running(), httpx.AsyncClient(timeout=10) as client, AsyncExitStack() as stack:
+    async with runtime.running(), httpx.AsyncClient(timeout=60) as client, AsyncExitStack() as stack:
         tools = TOOLS[:2] if case == 'delegation' else TOOLS
         parent = await start(client, runtime.url, runtime.key, tools)
         tokens = {'parent': parent}

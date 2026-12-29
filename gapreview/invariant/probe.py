@@ -89,7 +89,7 @@ async def integration(bad):
     with tempfile.TemporaryDirectory(prefix="gapreview-concurrent-") as directory:
         shop = harness.Shop(directory)
         try:
-            async with asyncio.timeout(30):
+            async with asyncio.timeout(60):
                 async with adapter.open("stock", "split2", shop) as invoke:
                     results = await asyncio.gather(
                         invoke("refund_order", {"order_id": "1001", "amount_cents": 9000}),
