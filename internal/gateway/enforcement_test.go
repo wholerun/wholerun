@@ -63,6 +63,117 @@ func callTool(t *testing.T, c *mcp.ClientSession, name string, args any, refused
 	return result
 }
 
+// R8a: both seen types of one ID share a total, including child calls.
+func TestOneLimitPerIDHTTP(t *testing.T) {
+	t.Parallel()
+	for _, source := range []string{"copies", "lookups", "tools"} {
+		for _, stringFirst := range []bool{false, true} {
+			for _, limited := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s/string-first=%v/limit=%v", source, stringFirst, limited), func(t *testing.T) {
+					t.Parallel()
+					forms := []any{1001, "1001"}
+					if stringFirst {
+						forms[0], forms[1] = forms[1], forms[0]
+					}
+					p := policy()
+					p["hidden"] = p["lookup"]
+					if !limited {
+						r := p["refund"]
+						r.Limit = nil
+						p["refund"] = r
+					}
+					var total atomic.Int64
+					var lookups atomic.Int32
+					f := newPolicyFixture(t, time.Hour, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+						if req.Params.Name == "refund" {
+							var args struct {
+								ID     json.RawMessage `json:"order_id"`
+								Amount int64           `json:"amount_cents"`
+							}
+							if json.Unmarshal(req.Params.Arguments, &args) != nil || (string(args.ID) != "1001" && string(args.ID) != `"1001"`) {
+								t.Error("shop received invalid refund")
+							} else {
+								total.Add(args.Amount)
+							}
+							return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
+						}
+						index := int(lookups.Add(1)) - 1
+						if source == "copies" {
+							result := orderResult(forms[0])
+							text, err := json.Marshal(orderResult(forms[1]).StructuredContent)
+							if err != nil {
+								t.Error("cannot encode lookup copy")
+							}
+							result.Content = []mcp.Content{&mcp.TextContent{Text: string(text)}}
+							return result, nil
+						}
+						return orderResult(forms[index]), nil
+					}, p)
+					root := f.start(t, "shop/lookup", "shop/hidden", "shop/refund")
+					client := f.client(t, root.Token)
+					// Check the released values, so refusal cannot pass because one type was unseen.
+					checkShown := func(raw []byte, want any) {
+						t.Helper()
+						var object struct {
+							ID json.RawMessage `json:"order_id"`
+						}
+						encoded, err := json.Marshal(want)
+						if err != nil || json.Unmarshal(raw, &object) != nil || !bytes.Equal(object.ID, encoded) {
+							t.Fatal("lookup did not show the requested ID type")
+						}
+					}
+					first := callTool(t, client, "lookup", nil, false)
+					raw, err := json.Marshal(first.StructuredContent)
+					if err != nil {
+						t.Fatal("cannot read lookup")
+					}
+					checkShown(raw, forms[0])
+					if source == "copies" {
+						if len(first.Content) != 1 {
+							t.Fatal("missing text copy")
+						}
+						checkShown([]byte(first.Content[0].(*mcp.TextContent).Text), forms[1])
+					} else {
+						tool := "lookup"
+						if source == "tools" {
+							tool = "hidden"
+						}
+						second := callTool(t, client, tool, nil, false)
+						raw, err = json.Marshal(second.StructuredContent)
+						if err != nil {
+							t.Fatal("cannot read lookup")
+						}
+						checkShown(raw, forms[1])
+					}
+					child := f.child(t, root.Token, 201, "shop/refund")
+					childClient := f.client(t, child.Token)
+					refund := func(c *mcp.ClientSession, id any, amount int, refused bool) {
+						t.Helper()
+						result, err := c.CallTool(context.Background(), &mcp.CallToolParams{Name: "shop__refund", Arguments: map[string]any{"order_id": id, "amount_cents": amount}})
+						if err != nil {
+							t.Fatal("refund exchange failed")
+						}
+						if result.IsError != refused {
+							t.Errorf("refund of %d: isError=%v, want %v", amount, result.IsError, refused)
+						}
+					}
+					refund(client, forms[0], 9000, false)
+					refund(childClient, forms[1], 9000, limited)
+					want := int64(18000)
+					if limited {
+						refund(childClient, forms[1], 1000, false)
+						refund(client, forms[0], 1, true)
+						want = 10000
+					}
+					if got := total.Load(); got != want {
+						t.Errorf("shop ledger total = %d, want %d", got, want)
+					}
+				})
+			}
+		}
+	}
+}
+
 // R9, R10: check every result copy and compare each attack with its rule off.
 func TestOwnerCopiesHTTP(t *testing.T) {
 	t.Parallel()
@@ -750,7 +861,7 @@ func TestAtomicAdmissionBeforeSendHTTP(t *testing.T) {
 		}
 		entries := journal(t, f.stateDir, rootID)
 		for _, entry := range entries {
-			if entry.Type == "admit" && entry.Taint && entry.Key == `["shop/refund",1001]` {
+			if entry.Type == "admit" && entry.Taint && entry.Key == `["shop/refund","1001"]` {
 				checked.Store(true)
 			}
 		}
@@ -769,7 +880,7 @@ func TestAtomicAdmissionBeforeSendHTTP(t *testing.T) {
 	if err != nil || tainted {
 		t.Fatal("refusal tainted run")
 	}
-	total, err := f.store.Total(root.Token, `["shop/refund",1001]`)
+	total, err := f.store.Total(root.Token, `["shop/refund","1001"]`)
 	if err != nil || total != 0 {
 		t.Fatal("refusal counted")
 	}
