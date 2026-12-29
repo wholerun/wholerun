@@ -34,11 +34,11 @@ func TestArguments(t *testing.T) {
 		t.Run("id="+id, func(t *testing.T) {
 			t.Parallel()
 			got, err := Arguments("shop/refund", rule, decoded(t, `{"id":`+id+`,"amount":1}`))
-			valid := id == `"9000"` || id == `9000` || id == `-9000` || id == `0` || id == `-0` || id == `9007199254740991` || id == `-9007199254740991`
+			valid := id == `"9000"` || id == `9000` || id == `-9000` || id == `0` || id == `9007199254740991` || id == `-9007199254740991`
 			if (err == nil) != valid {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if valid && (got.Seen[0].JSON != id || got.Seen[0].Kind != "order" || got.LimitKey != `["shop/refund",`+id+`]` || got.Amount != 1) {
+			if valid && (got.Seen[0].JSON != id || got.Seen[0].Kind != "order" || got.LimitKey != `["shop/refund","`+strings.Trim(id, `"`)+`"]` || got.Amount != 1) {
 				t.Fatal("incorrect admission")
 			}
 		})
@@ -70,6 +70,30 @@ func TestArguments(t *testing.T) {
 	}
 	if got, err := Arguments("shop/refund", settings.Rule{}, nil); err != nil || !reflect.DeepEqual(got, Admission{}) {
 		t.Fatal("rule off")
+	}
+}
+
+// Numeric -0 would give zero a second spelling in seen storage and limit keys.
+func TestNegativeZeroIdentity(t *testing.T) {
+	t.Parallel()
+	for _, rule := range []settings.Rule{
+		{Seen: []settings.Seen{{Path: path("/id"), Kind: "order"}}},
+		{Limit: &settings.Limit{Sum: path("/amount"), Per: path("/id"), Max: 10000}},
+	} {
+		if _, err := Arguments("shop/refund", rule, decoded(t, `{"id":-0,"amount":1}`)); err == nil {
+			t.Fatal("numeric -0 accepted as identity")
+		}
+		for _, id := range []string{`0`, `"0"`, `"-0"`} {
+			if _, err := Arguments("shop/refund", rule, decoded(t, `{"id":`+id+`,"amount":1}`)); err != nil {
+				t.Fatal("valid zero identity refused")
+			}
+		}
+	}
+	rule := settings.Rule{Remember: map[string]settings.Path{"order": path("/ids/*")}}
+	got, err := Result(rule, "", Copies{HasStructured: true, Structured: decoded(t, `{"ids":[-0,0,"0","-0"]}`), Content: []Block{text(`{"ids":[-0]}`)}})
+	want := []Value{{Kind: "order", JSON: `0`}, {Kind: "order", JSON: `"0"`}, {Kind: "order", JSON: `"-0"`}}
+	if err != nil || !reflect.DeepEqual(got.Remembered, want) {
+		t.Fatal("numeric -0 remembered or valid zero identity lost")
 	}
 }
 
@@ -217,13 +241,19 @@ func TestIdentityCollisions(t *testing.T) {
 	t.Parallel()
 	keys := map[string]bool{}
 	for _, tool := range []string{"a", "a|b", "a/b"} {
-		for _, id := range []string{`"b|c"`, `"c"`, `1`, `"1"`} {
+		for _, id := range []string{`"b|c"`, `"c"`, `1`, `2`, `"a\"b"`, `"a,b"`, `"a[b]"`, `"a"`, `"b"`} {
 			rule := settings.Rule{Limit: &settings.Limit{Sum: path("/n"), Per: path("/id")}}
 			got, err := Arguments(tool, rule, decoded(t, `{"id":`+id+`,"n":1}`))
 			if err != nil || keys[got.LimitKey] {
 				t.Fatal("limit key collision")
 			}
 			keys[got.LimitKey] = true
+			if id == `1` {
+				text, err := Arguments(tool, rule, decoded(t, `{"id":"1","n":1}`))
+				if err != nil || text.LimitKey != got.LimitKey {
+					t.Fatal("number and string have separate limits")
+				}
+			}
 		}
 	}
 	values := map[Value]bool{}

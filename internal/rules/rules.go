@@ -4,6 +4,7 @@ package rules
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
 	"strconv"
 
@@ -58,7 +59,8 @@ func Arguments(fullName string, rule settings.Rule, arguments any) (Admission, e
 		if !ok || len(values) != 1 || !identity(values[0]) {
 			return Admission{}, errors.New("limit.per: unreadable argument")
 		}
-		key = append(key, values[0])
+		// R8a: seen stays typed (R13), but both ID types must spend one total.
+		key = append(key, fmt.Sprint(values[0]))
 	}
 	encoded, err := strictjson.Encode(key)
 	if err != nil {
@@ -82,7 +84,7 @@ func identity(v any) bool {
 		return true
 	case json.Number:
 		_, ok := whole(x)
-		return ok
+		return ok && x != "-0"
 	default:
 		return false
 	}
