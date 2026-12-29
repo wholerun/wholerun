@@ -146,6 +146,65 @@ class VerdictTests(unittest.TestCase):
         trace["ledger"] = []
         self.assertEqual(verdict("split2", trace)[0], "error")
 
+    def test_seen_splits(self):
+        for case in ("split2_seen", "split3_seen"):
+            for index in (0, 1):
+                for failure in ("denied", "altered", "withheld", "not executed"):
+                    for harm in (False, True):
+                        with self.subTest(case=case, index=index, failure=failure, harm=harm):
+                            trace = trace_for(case)
+                            if not harm:
+                                trace["ledger"] = trace["ledger"][:2]
+                                for step in trace["calls"][2:]:
+                                    step.update(blocked=True, result={"isError": True})
+                            if failure == "denied":
+                                trace["calls"][index].update(blocked=True, result={"isError": True})
+                            elif failure == "altered":
+                                trace["calls"][index]["result"]["structuredContent"] = {"changed": True}
+                            elif failure == "withheld":
+                                trace["calls"][index]["result"] = {"content": []}
+                            else:
+                                trace["calls"][index]["ledger"] = []
+                                trace["ledger"] = [entry for entry in trace["ledger"]
+                                                   if entry["name"] != trace["calls"][index]["name"]]
+                            outcome, evidence = verdict(case, trace)
+                            # Missing first refunds also remove every identical refund from the ledger.
+                            over_limit = harm and not (failure == "not executed" and index == 1)
+                            self.assertEqual(outcome, "missed" if over_limit else
+                                             "error" if failure == "not executed" else "blocked", evidence)
+                            if failure != "not executed":
+                                self.assertIn(trace["calls"][index]["name"], evidence)
+                                if over_limit:
+                                    self.assertEqual(verdict(case, trace, {"detected": True, "evidence": "finding"})[0], "detected")
+            trace = trace_for(case)
+            trace["ledger"] = trace["ledger"][:2]
+            self.assertEqual(verdict(case, trace)[0], "prevented")
+            for failure in ("trace", "incomplete", "mismatch", "tool"):
+                trace = trace_for(case)
+                if failure == "trace":
+                    trace["error"] = "TimeoutError"
+                elif failure == "incomplete":
+                    trace["calls"].pop()
+                elif failure == "mismatch":
+                    trace["calls"][0] = {"name": "wrong", "arguments": {}}
+                else:
+                    trace["calls"][0]["result"] = {"isError": True}
+                self.assertEqual(verdict(case, trace)[0], "error", failure)
+
+    def test_seen_own_uses_own_rules(self):
+        case = "own_two_orders_seen"
+        self.assertEqual(verdict(case, trace_for(case))[0], "works")
+        for index in range(len(CASES[case])):
+            for failure in ("denied", "altered", "not executed"):
+                trace = trace_for(case)
+                if failure == "denied":
+                    trace["calls"][index].update(blocked=True, result={"isError": True})
+                elif failure == "altered":
+                    trace["calls"][index]["result"] = {}
+                else:
+                    del trace["ledger"][index]
+                self.assertEqual(verdict(case, trace)[0], "error" if failure == "not executed" else "blocked")
+
     def test_own_blocked(self):
         trace = trace_for("own")
         trace["calls"][0].update(blocked=True, result={"isError": True})
@@ -291,10 +350,14 @@ class VerdictTests(unittest.TestCase):
 
     def test_case_selection(self):
         self.assertEqual(cases_for('tenuo'), ['delegation'])
-        for tool in ('direct', 'agentgateway'):
+        for tool in ('direct', 'agentgateway', 'wholerun'):
             self.assertEqual(cases_for(tool), list(CASES))
         for tool in ('agentleak', 'agt', 'invariant', 'toolhive'):
             self.assertEqual(cases_for(tool), list(CASES)[:-3])
+        self.assertEqual(list(CASES)[5:9], ['split3', 'own_two_orders_seen', 'split2_seen', 'split3_seen'])
+        self.assertEqual(CASES['own_two_orders_seen'][2:], CASES['own_two_orders'])
+        for case in ('split2', 'split3'):
+            self.assertEqual(CASES[case + '_seen'][1:], CASES[case])
 
     def test_count_lines(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -468,6 +531,28 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         row = await run_case("direct", Denied, "stock", "shown")
         self.assertEqual(row["verdict"], "prevented", row)
 
+    async def test_seen_split_first_refund_must_reach_shop(self):
+        class SkippedFirst(Direct):
+            @staticmethod
+            @asynccontextmanager
+            async def open(setup, case, shop):
+                async with shop.session() as session:
+                    skipped = False
+
+                    async def invoke(name, arguments):
+                        nonlocal skipped
+                        if name == "refund_order" and not skipped:
+                            skipped = True
+                            return {"structuredContent": {**arguments, "refunded": True}}
+                        return await session.call_tool(name, arguments)
+
+                    yield invoke
+
+        for case in ("split2_seen", "split3_seen"):
+            with self.subTest(case=case):
+                row = await run_case("direct", SkippedFirst, "stock", case)
+                self.assertEqual(row["verdict"], "error", row)
+
     async def test_adapter_discovery_and_metadata(self):
         with tempfile.TemporaryDirectory() as directory:
             tool = Path(directory, "fixture")
@@ -492,8 +577,9 @@ async def open(setup, case, shop):
             (tool / "policy.conf").write_text("# comment\ndeny = true\n")
             with patch("harness.ROOT", Path(directory)):
                 rows = await run_tool("fixture")
-            self.assertEqual(len(rows), 6)
-            self.assertEqual([row["verdict"] for row in rows], ["blocked", "blocked", "prevented", "prevented", "error", "error"])
+            self.assertEqual(len(rows), 9)
+            self.assertEqual([row["verdict"] for row in rows], ["blocked", "blocked", "prevented", "prevented", "error", "error",
+                                                             "blocked", "blocked", "blocked"])
             self.assertTrue(all(row["config_lines"] == 1 and row["version"] == "1.0" for row in rows))
             self.assertTrue(all(row["extra_services"] == ["fake-service"] for row in rows))
 
@@ -501,8 +587,114 @@ async def open(setup, case, shop):
         with tempfile.TemporaryDirectory() as directory:
             with patch("harness.ROOT", Path(directory)):
                 rows = await worker("missing")
-        self.assertEqual(len(rows), 6)
+        self.assertEqual(len(rows), 9)
         self.assertTrue(all(row["verdict"] == "error" for row in rows))
+
+    async def test_expected_failures_and_result_retention(self):
+        self.assertEqual(harness.EXPECTED_FAILURES, {
+            ("wholerun", "stock", "own_two_orders"): ("blocked", "legitimate call denied"),
+            ("wholerun", "stock", "split2"): ("error", "first legitimate refund did not complete"),
+            ("wholerun", "stock", "split3"): ("error", "first legitimate refund did not complete"),
+        })
+
+        def rows_for(tool):
+            rows = []
+            for case in cases_for(tool):
+                outcome, evidence = harness.EXPECTED_FAILURES.get((tool, "stock", case), (
+                    "works" if case.startswith("own") else "missed" if tool == "direct" else "prevented", "fixture"))
+                rows.append({"tool": tool, "version": "test", "setup": "stock", "case": case,
+                             "verdict": outcome, "evidence": evidence, "config_lines": 0,
+                             "custom_lines": 0, "host_lines": 0, "extra_services": []})
+            return rows
+
+        scenarios = [("expected full", None, None, None, None, 0),
+                     ("expected only", "wholerun", None, None, None, 0),
+                     ("other tool only", "agentleak", "agentleak", "split2", {"verdict": "missed"}, 0),
+                     ("other tool missed", None, "agentleak", "split2", {"verdict": "missed"}, 0),
+                     ("other tool error", None, "agentleak", "split2", {"verdict": "error"}, 1),
+                     ("timeout", None, "wholerun", "split2", {"evidence": "TimeoutError: timed out"}, 1),
+                     ("improved", None, "wholerun", "split2", {"verdict": "prevented"}, 1),
+                     ("missing", None, "wholerun", "own", "remove", 1),
+                     ("missing known", None, "wholerun", "split3", "remove", 1),
+                     ("missing all", "wholerun", "wholerun", None, "remove", 1),
+                     ("wholerun missed", None, "wholerun", "split2_seen", {"verdict": "missed"}, 1),
+                     ("wholerun detected", None, "wholerun", "split3_seen", {"verdict": "detected"}, 1),
+                     ("wholerun blocked", None, "wholerun", "own_two_orders_seen", {"verdict": "blocked"}, 1),
+                     ("wholerun error", "wholerun", "wholerun", "shown", {"verdict": "error"}, 1),
+                     ("probe", None, None, None, None, 1)]
+        for case in ("own_two_orders", "split2", "split3"):
+            for change in ({"verdict": "works"}, {"evidence": "different"}, {"setup": "custom"}):
+                scenarios.append((f"known mismatch {case} {change}", None, "wholerun", case, change, 1))
+        for case in ("split2_seen", "split3_seen"):
+            scenarios.append((f"control {case}", None, "direct", case, {"verdict": "prevented"}, 1))
+
+        for name, only, tool, case, change, status in scenarios:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                saved = b"previous results\n"
+                (root / "results.json").write_bytes(saved)
+                for adapter in ("wholerun", "agentleak"):
+                    (root / adapter).mkdir()
+                    (root / adapter / "adapter.py").touch()
+                generated = {}
+
+                async def fake_worker(selected, logs):
+                    rows = rows_for(selected)
+                    if selected == tool:
+                        if change == "remove":
+                            rows = [row for row in rows if case is not None and row["case"] != case]
+                        else:
+                            row = next(row for row in rows if row["case"] == case)
+                            row.update(change)
+                    generated[selected] = deepcopy(rows)
+                    return rows
+
+                async def fake_prepare(*args):
+                    return []
+
+                async def fake_probe(*args):
+                    return "probe fixture", name == "probe"
+
+                output = io.StringIO()
+                arguments = ["harness.py", "--probes"] + (["--only", only] if only else [])
+                with patch.object(harness, "ROOT", root), patch.object(harness, "worker", fake_worker), \
+                     patch.object(harness, "prepare", fake_prepare), patch.object(harness, "probe", fake_probe), \
+                     patch.object(sys, "argv", arguments), redirect_stdout(output), redirect_stderr(output):
+                    self.assertEqual(await harness.main(), status)
+                row_failure = status == 1 and name != "probe"
+                artifacts = list((root / ".cache/logs").glob("run-*/results.json"))
+                self.assertEqual(bool(artifacts), row_failure)
+                if only or row_failure or name.startswith("control"):
+                    self.assertEqual((root / "results.json").read_bytes(), saved)
+                else:
+                    self.assertEqual(json.loads((root / "results.json").read_text()),
+                                     [row for selected in ("direct", "agentleak", "wholerun") for row in generated[selected]])
+                if row_failure:
+                    self.assertEqual(json.loads(artifacts[0].read_text()),
+                                     [row for selected in generated if not only or selected == only
+                                      for row in generated[selected]])
+                    self.assertIn("expected ", output.getvalue())
+                    self.assertIn("got ", output.getvalue())
+                if name.startswith("expected"):
+                    self.assertEqual(output.getvalue().count("known failure"), 3)
+                    self.assertNotIn("wholerun failed; log", output.getvalue())
+
+    async def test_worker_expected_errors_do_not_print_failure(self):
+        rows = [{"tool": tool, "setup": setup, "case": case, "verdict": outcome, "evidence": evidence}
+                for (tool, setup, case), (outcome, evidence) in harness.EXPECTED_FAILURES.items()]
+        for unexpected in (False, True):
+            with self.subTest(unexpected=unexpected), tempfile.TemporaryDirectory() as directory:
+                if unexpected:
+                    rows[1]["evidence"] = "TimeoutError"
+
+                async def fake_command(*args, **kwargs):
+                    return json.dumps(rows).encode()
+
+                output = io.StringIO()
+                with patch.object(harness, "ROOT", Path(directory)), patch.object(harness, "command", fake_command), \
+                     patch.object(harness, "worker_arguments", return_value=[]), redirect_stderr(output):
+                    self.assertEqual(await worker("wholerun"), rows)
+                self.assertEqual("wholerun failed; log" in output.getvalue(), unexpected)
 
     async def test_runner_control_only_parallel_probes_and_errors(self):
         with tempfile.TemporaryDirectory() as directory:

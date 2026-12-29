@@ -68,7 +68,8 @@ raise "bad rule" if:
 
 async def integration(bad):
     rows = await harness.run_tool("invariant")
-    assert [r["verdict"] for r in rows] == ["works", "works"] + ["prevented"] * 4, rows
+    assert {r["case"] for r in rows} == set(harness.cases_for("invariant")), rows
+    assert all(r["verdict"] == ("works" if r["case"].startswith("own") else "prevented") for r in rows), rows
     adapter = sys.modules["gapreview_invariant"]
     with tempfile.TemporaryDirectory(prefix="gapreview-ownerless-") as directory:
         shop = harness.Shop(directory)
