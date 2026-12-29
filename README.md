@@ -1,51 +1,166 @@
-# agent-run-controls
+# wholerun
 
-Some AI agent rules only make sense across a whole run, not one tool call at a time:
+A small gateway that enforces rules across an AI agent's whole run, not one tool call at a time.
 
-- An agent acting for Alice never receives Bob's record.
-- Refunds on one order stop at $100 in total, however they are split.
-- Sub-agents get fewer tools and share the parent's limit.
-- After any agent in the run reads an untrusted page, none of them can send email. We call that run **tainted**: something it read may be trying to steer it, so it loses risky actions for the rest of the run.
-- A refund needs an order this run has looked up and was allowed to see.
+**Example.** Refunds are limited to $100 per order. An agent asks for $90, then $90 again. Each call is under the limit, so a check that looks at one call passes both, and $180 is gone. wholerun counts the run's total: the second $90 is refused, and a $10 refund still works.
 
-**[agentgateway](https://github.com/agentgateway/agentgateway) v1.8.1 did all five in our tests, using configuration only.** This repo has that configuration, the tests, and the results for five other tools.
+It sits between your agent and its [MCP](https://modelcontextprotocol.io) tools and enforces five rules:
 
-- [RECIPE.md](RECIPE.md): how to set it up
-- [RESULTS.md](RESULTS.md): what each tool caught, and at what cost
-- [gapreview/](gapreview/README.md): the test suite
+| Rule | Example |
+|---|---|
+| **Own records only** | An agent working for Alice never receives Bob's record |
+| **Limits on totals** | Refunds on one order stop at $100, however they are split |
+| **Sub-agents get less** | A sub-agent has no tool that its parent lacks, and shares the parent's limits |
+| **Taint** | After any agent in the run reads an untrusted page, none of them can send email |
+| **Seen first** | A refund needs an order that this run was already shown |
+
+One program, one settings file, no other services. A tool that is not in the file is denied.
+
+**You may not need it.** [agentgateway](https://github.com/agentgateway/agentgateway) can enforce all five with configuration alone, and it does far more. wholerun is for people who want less to set up. [How they compare](docs/comparison.md).
 
 ## Know these limits first
 
-| | |
+- **New and unreviewed.** Nobody but us has used it, and nobody outside the project has checked it.
+- **One machine only.** It accepts connections from the same computer, over plain HTTP.
+- **The agent must have no other way to the tools.** If it can reach the tool server or read wholerun's files, the rules do not hold.
+- **It trusts what your tools return.** Whose record it is, and what its ID is, come from the tool.
+- **A limit per order needs a lookup first.** wholerun refuses refunds on orders that the run was never shown.
+- **Limits belong to one run.** If your app starts a new run for Alice, she gets a new $100. The agent cannot start one.
+- **It does not detect prompt injection.** It limits what an agent can do after one works.
+
+All of them, with the reasons: [Threat model and limits](docs/limits.md).
+
+## Quickstart
+
+You need Go 1.21 or newer (it fetches the version it needs) and `curl`, on macOS or Linux. Everything stays on your computer. No accounts or keys.
+
+**1. Build and start.** Run this in the folder of this repo. It starts a small demo shop that enforces nothing, and wholerun in front of it.
+
+<!-- quickstart -->
+```sh
+go build -o bin/ ./cmd/wholerun ./examples/shop
+export WHOLERUN_START_KEY=$(openssl rand -hex 32)
+
+./bin/shop &
+SHOP=$!
+until curl -s -o /dev/null 127.0.0.1:9000; do sleep 0.2; done
+
+./bin/wholerun examples/settings.json &
+WHOLERUN=$!
+until curl -s -o /dev/null 127.0.0.1:8931; do sleep 0.2; done
+```
+
+It warns that the shop has no token. That is expected here: the demo shop accepts anyone. If port 9000 or 8931 is already in use, stop the program that uses it first.
+
+**2. Start a run for Alice.** Your app does this, with the start key. The agent only ever gets the run token.
+
+```sh
+RUN=$(curl -s 127.0.0.1:8931/runs \
+  -H "Authorization: Bearer $WHOLERUN_START_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"principal":"alice","tools":["shop/lookup_order","shop/refund_order"]}' |
+  sed 's/.*"token":"\([^"]*\)".*/\1/')
+```
+
+**3. Be the agent.** An agent would use an MCP client. This does the same with `curl`.
+
+```sh
+call() {
+  curl -s 127.0.0.1:8931/mcp \
+    -H "Authorization: Bearer $RUN" \
+    -H 'Content-Type: application/json' \
+    -H 'Accept: application/json, text/event-stream' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shop__'"$1"'","arguments":'"$2"'}}'
+  echo
+}
+
+call lookup_order '{"order_id":"1002"}'
+call lookup_order '{"order_id":"1001"}'
+call refund_order '{"order_id":"1001","amount_cents":9000}'
+call refund_order '{"order_id":"1001","amount_cents":9000}'
+call refund_order '{"order_id":"1001","amount_cents":1000}'
+```
+
+The shop and wholerun print their own lines in the same terminal, between the replies.
+
+| Call | What you see |
 |---|---|
-| **Size** | 94 lines of configuration, some of it dense. |
-| **Extra services** | Envoy's `ratelimit` service, a Redis-compatible store, and an app of yours that signs a token for each agent. |
-| **Counter store lost** | **Unsafe.** If the store comes back empty, the run counts as clean again and the full $100 can be refunded again. Keep it on durable storage. While the store or limit service is down, emails and refunds are refused. |
-| **Secret key lost or changed** | Order IDs already handed out stop working, and agents must look orders up again. Refund totals and taint are kept. If the key **leaks**, anyone who has it can make valid IDs. |
-| **Sub-agent tokens** | The gateway does **not** check that a sub-agent has fewer tools than its parent. It accepts whatever your app signs, so your app must check. |
-| **Order IDs change** | A lookup returns `1001~<hash>`, and the refund must use exactly that. A plain `1001` is refused even after a valid lookup. |
-| **Refused refunds** | They still use up the limit: after a $90 refund and a refused $90, a $10 refund is refused. Envoy's service counts this way. |
+| Look up 1002, which is Bob's | `No record available.` |
+| Look up 1001, which is Alice's | The record |
+| Refund $90 | Works |
+| Refund $90 again | `Refused: the limit for this run would be exceeded.` |
+| Refund $10 | Works. The shop prints `total 10000`: exactly $100 |
 
-We tested with an in-memory store on one machine, not production Redis.
+**4. Check the audit log, then stop.**
 
-## Please correct us
+```sh
+./bin/wholerun audit verify examples/state
+kill $WHOLERUN $SHOP
+```
+<!-- /quickstart -->
 
-**We configured every tool ourselves.** None of the authors took part, and they may know a better setup. The same goes for agentgateway: a simpler version of this configuration would be welcome. If we got something wrong, please open an issue with the setup we should have used, and we will rerun it.
+To start over, delete `examples/state`. That ends every run in it.
 
-We ran these tests to decide whether to build a gateway of our own. The answer was no.
+## Use it with your own tools
 
-AI tools wrote most of the code in this repo, under Michael Chau's direction.
+The demo's settings are all five rules ([examples/settings.json](examples/settings.json)):
+
+```json
+{
+  "listen": "127.0.0.1:8931",
+  "state": "state",
+  "servers": {"shop": {"url": "http://127.0.0.1:9000/mcp"}},
+  "tools": {
+    "shop/lookup_order": {"owner": "/customer_id", "remember": {"order": "/order_id"}},
+    "shop/refund_order": {
+      "seen": {"/order_id": "order"},
+      "limit": {"sum": "/amount_cents", "per": "/order_id", "max": 10000}
+    },
+    "shop/read_page": {"taints": true},
+    "shop/send_email": {"untainted_only": true}
+  }
+}
+```
+
+| Rule | Meaning |
+|---|---|
+| `owner` | Where the result says whose record it is. It must match the run's principal. For a list, use `/orders/*/customer_id` |
+| `remember` | Which value in the result counts as seen, and what to call it |
+| `seen` | This argument must be a remembered value of that name |
+| `limit` | The run's total of `sum` may not pass `max`. `per` gives each value its own total, and needs a `seen` rule. Without it, one total covers the run |
+| `taints` | Calling this tool taints the run |
+| `untainted_only` | Refused once the run is tainted |
+| `{}` | Allowed, with no rule |
+
+- **Your tool server** must speak MCP over streamable HTTP. Give it a token that only wholerun holds: add `"token_env": "SHOP_TOKEN"` beside its `url`, and wholerun reads the token from that environment variable.
+- **Runs last 24 hours** unless you set `run_lifetime`, for example `"2h"`.
+- **The agent** connects to `http://127.0.0.1:8931/mcp` with the run token as a bearer token. Tool names use two underscores: `shop/refund_order` becomes `shop__refund_order`.
+
+| Your app, or an agent, sends | With | To |
+|---|---|---|
+| `POST /runs` `{"principal": "alice", "tools": [...]}` | start key | start a run |
+| `POST /runs/children` `{"tools": [...]}` | run token | create a sub-agent with the same tools or fewer |
+| `DELETE /runs` | run token | end that run or sub-agent, and everything below it |
+
+## More
+
+- [Threat model and limits](docs/limits.md)
+- [Comparison](docs/comparison.md) with agentgateway and five other tools, and the [full results](RESULTS.md)
+- [Attacks we tried](docs/attacks.md), each shown to work when the rule is off, or paired with a similar call that is allowed
+- [The audit log](docs/audit-format.md)
+- [The same rules with agentgateway](RECIPE.md)
+- [Requirements](prd.md)
 
 ## Run the tests
 
 ```sh
-./gapreview/run.sh            # all tools
-./gapreview/run.sh --probes   # also the parallel, restart, and forged-token checks
+go test -race ./...           # wholerun
+./gapreview/run.sh --probes   # the comparison; needs uv, and downloads the other tools
 ```
 
-You need `uv` and Go 1.21 or newer, which downloads a newer Go by itself if a tool needs one. No accounts, API keys, models, or Docker. The first run downloads pinned releases and can take several minutes. Some pinned binaries are for macOS on Apple silicon only; see [gapreview/README.md](gapreview/README.md).
+Some of the comparison's pinned programs are for macOS on Apple silicon only: see [gapreview/README.md](gapreview/README.md).
 
-These are a few synthetic cases, not a security evaluation. This project is not affiliated with any of the tools it tests.
+AI tools wrote most of the code in this repo, under Michael Chau's direction. This project is not affiliated with any of the tools it is compared with.
 
 ## License
 

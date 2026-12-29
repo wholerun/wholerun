@@ -1,0 +1,59 @@
+# Not run yet: this repository has no remote.
+name: test
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+      - run: test -z "$(gofmt -l cmd internal examples)"
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+      - name: Fuzz briefly
+        run: |
+          go test -run '^$' -fuzz '^FuzzLoad$' -fuzztime 20s ./internal/settings
+          go test -run '^$' -fuzz '^FuzzDecode$' -fuzztime 20s ./internal/strictjson
+          go test -run '^$' -fuzz '^FuzzReplay$' -fuzztime 20s ./internal/state
+          go test -run '^$' -fuzz '^FuzzVerify$' -fuzztime 20s ./internal/audit
+          go test -run '^$' -fuzz '^FuzzResult$' -fuzztime 20s ./internal/rules
+
+  comparison:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # ToolHive and OPA are pinned for macOS on Apple silicon only.
+          - os: ubuntu-latest
+            run: ./gapreview/run.sh --only wholerun --probes && ./gapreview/run.sh --only agentgateway --probes
+          - os: macos-latest
+            run: ./gapreview/run.sh --probes && git diff --exit-code gapreview/results.json
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv run --with mcp==1.26.0 --python 3.12 python -m unittest discover -s gapreview
+      - run: ${{ matrix.run }}
