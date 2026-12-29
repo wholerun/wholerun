@@ -129,7 +129,6 @@ func TestBinaryRulesCrash(t *testing.T) {
 			}
 			handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return shop }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, Logger: quiet})
 			remote := httptest.NewServer(handler)
-			shopAddress := remote.Listener.Addr().String()
 			defer func() { remote.Close() }()
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
@@ -253,14 +252,13 @@ func TestBinaryRulesCrash(t *testing.T) {
 					}
 				}
 				tr.CloseIdleConnections()
-				shopListener, err := net.Listen("tcp", shopAddress)
-				if err != nil {
-					t.Fatal("shop restart failed")
+				// Keep the drained ledger, but avoid racing other tests for the freed port.
+				previousURL := remote.URL
+				remote = httptest.NewServer(handler)
+				config = strings.Replace(config, previousURL, remote.URL, 1)
+				if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+					t.Fatal(err)
 				}
-				remote = httptest.NewUnstartedServer(handler)
-				remote.Listener.Close()
-				remote.Listener = shopListener
-				remote.Start()
 				current = startProcess(t, binary, path, binaryKey)
 				current.ready(t)
 				parentClient := crashClient(t, address, root.Token)

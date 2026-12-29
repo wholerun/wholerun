@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"wholerun.dev/internal/audit"
 	"wholerun.dev/internal/settings"
 	"wholerun.dev/internal/state"
 	"wholerun.dev/internal/strictjson"
@@ -153,6 +154,10 @@ func newShopFixture(t *testing.T, lifetime time.Duration, hook func(context.Cont
 				ID     json.RawMessage `json:"id"`
 			}
 			_ = json.Unmarshal(b, &envelope)
+			if envelope.Method == "tools/list" && f.fault.Load() == 9 {
+				writeJSON(w, 200, map[string]any{"jsonrpc": "2.0", "id": envelope.ID, "error": map[string]any{"code": -32603, "message": secretArgument}})
+				return
+			}
 			if envelope.Method == "tools/call" && f.fault.Load() != 0 {
 				f.mu.Lock()
 				f.calls = append(f.calls, "received")
@@ -203,7 +208,12 @@ func newShopFixture(t *testing.T, lifetime time.Duration, hook func(context.Cont
 	for name, rule := range policy {
 		cfg.Tools["shop/"+name] = settings.Tool{Server: "shop", Name: name, AgentName: "shop__" + name, Rule: rule}
 	}
-	f.gateway, err = New(context.Background(), cfg, f.store, testKey, slog.New(slog.NewTextHandler(&f.logs, nil)))
+	auditLog, err := audit.Open(f.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = auditLog.Close() })
+	f.gateway, err = New(context.Background(), cfg, f.store, auditLog, testKey, slog.New(slog.NewTextHandler(&f.logs, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -673,7 +683,7 @@ func TestInvalidStartKey(t *testing.T) {
 		strings.Repeat("x", 20) + " ",
 		strings.Repeat("界", 7),
 	} {
-		g, err := New(context.Background(), f.gateway.settings, f.store, key, quiet)
+		g, err := New(context.Background(), f.gateway.settings, f.store, nil, key, quiet)
 		if err == nil {
 			g.Close()
 			t.Fatal("invalid start key accepted")
@@ -800,7 +810,7 @@ func TestCatalogErrors(t *testing.T) {
 					},
 				},
 			}
-			g, err := New(context.Background(), cfg, store, testKey, quiet)
+			g, err := New(context.Background(), cfg, store, nil, testKey, quiet)
 			if err == nil {
 				g.Close()
 				t.Fatal("invalid catalog accepted")
@@ -943,8 +953,13 @@ func TestHeaderMismatchNotRetried(t *testing.T) {
 					},
 				},
 			}
+			auditLog, err := audit.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = auditLog.Close() })
 			f := &fixture{store: store}
-			f.gateway, err = New(context.Background(), cfg, store, testKey, slog.New(slog.NewTextHandler(&f.logs, nil)))
+			f.gateway, err = New(context.Background(), cfg, store, auditLog, testKey, slog.New(slog.NewTextHandler(&f.logs, nil)))
 			if err != nil {
 				t.Fatal(err)
 			}

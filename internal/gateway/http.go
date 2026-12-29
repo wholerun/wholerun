@@ -31,6 +31,7 @@ func addTool(s *mcp.Server, t *mcp.Tool, h mcp.ToolHandler) (err error) {
 	return nil
 }
 
+// ServeHTTP confines run credentials and tool access to loopback clients.
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	host := r.Host
 	if h, _, err := net.SplitHostPort(host); err == nil {
@@ -71,7 +72,7 @@ func (g *Gateway) isStart(token string) bool {
 
 func (g *Gateway) serve(w http.ResponseWriter, r *http.Request) {
 	token := bearer(r)
-	if g.store.Err() != nil {
+	if g.store.Err() != nil || (g.auditError() != nil && (r.URL.Path != "/mcp" || r.Method != http.MethodPost)) {
 		fail(w, http.StatusServiceUnavailable)
 		return
 	}
@@ -92,6 +93,9 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		next, info, err := g.store.Start(req.Principal, req.Tools)
+		if err == nil {
+			err = g.lifecycle("run_started", info)
+		}
 		g.created(w, next, info, err)
 		return
 	}
@@ -114,10 +118,30 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		// Let Child distinguish wider requests from malformed root requests (R3).
 		next, child, err := g.store.Child(token, req.Tools)
+		if err == nil {
+			err = g.lifecycle("child_created", child)
+		} else if errors.Is(err, state.ErrDenied) || errors.Is(err, state.ErrFull) {
+			first, countErr := g.store.CountCall(token, g.callCap)
+			event := "child_refused"
+			if first {
+				event = "run_full"
+			}
+			if countErr == nil || first {
+				if auditErr := g.lifecycle(event, info); auditErr != nil {
+					err = auditErr
+				}
+			} else if !errors.Is(countErr, state.ErrFull) {
+				err = countErr
+			}
+		}
 		g.created(w, next, child, err)
 	case r.URL.Path == "/runs" && r.Method == http.MethodDelete:
 		if err := g.store.End(token); err != nil {
 			stateError(w, err)
+			return
+		}
+		if err := g.lifecycle("run_ended", info); err != nil {
+			fail(w, http.StatusServiceUnavailable)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -210,6 +234,27 @@ func (g *Gateway) mcp(w http.ResponseWriter, r *http.Request, token string, info
 		if _, object := value.(map[string]any); err != nil || !object {
 			// An ambiguous body has no trusted tool name (R8b, R18).
 			g.log.Warn("tool decision", "run_id", info.ID, "category", "arguments")
+			var envelope struct {
+				Method string `json:"method"`
+			}
+			if json.Unmarshal(b, &envelope) == nil && envelope.Method == "tools/call" {
+				if g.auditError() != nil {
+					fail(w, http.StatusServiceUnavailable)
+					return
+				}
+				first, countErr := g.store.CountCall(token, g.callCap)
+				if first {
+					if g.lifecycle("run_full", info) != nil {
+						fail(w, http.StatusServiceUnavailable)
+						return
+					}
+				} else if countErr == nil {
+					if g.decision("call", "refused", "unknown", "arguments", info, false) != nil {
+						fail(w, http.StatusServiceUnavailable)
+						return
+					}
+				}
+			}
 			fail(w, http.StatusBadRequest)
 			return
 		}
@@ -234,18 +279,39 @@ func (g *Gateway) mcp(w http.ResponseWriter, r *http.Request, token string, info
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			if method == "tools/call" {
 				call := req.(*mcp.CallToolRequest)
-				for full, tool := range g.tools {
+				full := "unknown"
+				for name, tool := range g.tools {
 					if call.Params != nil && tool.Name == call.Params.Name {
-						if slices.Contains(info.Tools, full) {
-							return next(ctx, method, req)
-						}
-						g.diagnostic(g.settings.Tools[full], info.ID, "tool")
-						return toolError(refusal)
+						full = name
+						break
 					}
 				}
-				// The caller controls unknown names, so omit them from diagnostics (R18).
-				g.log.Warn("tool decision", "run_id", info.ID, "category", "tool")
+				if g.auditError() != nil {
+					return g.auditRefusal(full, info, false)
+				}
+				first, err := g.store.CountCall(token, g.callCap)
+				if err != nil {
+					if first && g.lifecycle("run_full", info) != nil {
+						return g.auditRefusal(full, info, false)
+					}
+					return toolError(stateRefusal(err))
+				}
+				if _, known := g.tools[full]; known {
+					if slices.Contains(info.Tools, full) {
+						return next(ctx, method, req)
+					}
+					g.diagnostic(g.settings.Tools[full], info.ID, "tool")
+				} else {
+					// The caller controls unknown names, so omit them from diagnostics (R18).
+					g.log.Warn("tool decision", "run_id", info.ID, "category", "tool")
+				}
+				if g.decision("call", "refused", full, "tool", info, false) != nil {
+					return g.auditRefusal(full, info, false)
+				}
 				return toolError(refusal)
+			}
+			if g.auditError() != nil {
+				return nil, errors.New("storage unavailable")
 			}
 			return next(ctx, method, req)
 		}

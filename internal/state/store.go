@@ -62,6 +62,7 @@ type run struct {
 	seq    uint64
 	size   int64
 	file   *os.File
+	calls  uint64 // Memory only; reset on restart (R19c).
 	dead   bool
 }
 
@@ -575,4 +576,22 @@ func (s *Store) Remember(token string, values []Value) error {
 		return nil
 	}
 	return s.append(r, entry{Type: "seen", Values: fresh})
+}
+
+// CountCall bounds audited calls and refused child requests across the root and its children (R19c).
+// full is true only for the first excess request, which needs a run_full record.
+func (s *Store) CountCall(token string, cap uint64) (full bool, err error) {
+	r, _, err := s.acquire(token)
+	if err != nil {
+		return false, err
+	}
+	defer r.mu.Unlock()
+	if r.calls > cap {
+		return false, ErrFull
+	}
+	r.calls++
+	if r.calls > cap {
+		return true, ErrFull
+	}
+	return false, nil
 }

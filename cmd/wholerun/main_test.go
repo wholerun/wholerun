@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -21,7 +22,9 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"wholerun.dev/internal/audit"
 	"wholerun.dev/internal/state"
+	"wholerun.dev/internal/testprocess"
 )
 
 const binaryKey = "binary-test-start-key-long-enough"
@@ -34,12 +37,16 @@ type processLogs struct {
 	buf   bytes.Buffer
 	ready chan struct{}
 	once  sync.Once
+	// started closes on the first output. The program always prints something.
+	started   chan struct{}
+	startOnce sync.Once
 }
 
 func (l *processLogs) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	n, err := l.buf.Write(p)
+	l.startOnce.Do(func() { close(l.started) })
 	if strings.Contains(l.buf.String(), "msg=listening") {
 		l.once.Do(func() { close(l.ready) })
 	}
@@ -60,9 +67,35 @@ type process struct {
 	err  error
 }
 
+// startProcess retries a launch that died before the program ran. Go's race
+// detector sometimes crashes the forked child on macOS, whatever it starts.
 func startProcess(t *testing.T, binary, path, key string) *process {
 	t.Helper()
-	logs := &processLogs{ready: make(chan struct{})}
+	for range 3 {
+		p := launch(t, binary, path, key)
+		select {
+		case <-p.logs.started:
+			return p
+		case <-p.done:
+		}
+		if !diedBeforeRunning(p) {
+			return p
+		}
+		t.Log("the race detector crashed a launch; trying again")
+	}
+	t.Fatal("no launch survived the race detector")
+	return nil
+}
+
+// diedBeforeRunning is narrow, so that a real crash still fails the test: Go
+// programs print a trace, and wholerun prints its reason for not starting.
+func diedBeforeRunning(p *process) bool {
+	return testprocess.DiedBeforeRunning(p.cmd, p.logs.String())
+}
+
+func launch(t *testing.T, binary, path, key string) *process {
+	t.Helper()
+	logs := &processLogs{ready: make(chan struct{}), started: make(chan struct{})}
 	cmd := exec.Command(binary, path)
 	for _, env := range os.Environ() {
 		if !strings.HasPrefix(env, "WHOLERUN_START_KEY=") {
@@ -95,7 +128,7 @@ func (p *process) ready(t *testing.T) {
 	select {
 	case <-p.logs.ready:
 	case <-p.done:
-		t.Fatal("process failed during startup")
+		t.Fatalf("process failed during startup: %v: %s", p.err, p.logs.String())
 	case <-timer.C:
 		t.Fatal("startup deadline exceeded")
 	}
@@ -268,7 +301,9 @@ func TestBinaryPersistence(t *testing.T) {
 	}
 	checkTools(t, address, root.Token, []string{"shop__lookup", "shop__refund"})
 	checkTools(t, address, child.Token, []string{"shop__refund"})
+	verifyBinary(t, binary, filepath.Join(dir, "state"), "", 0)
 	first.stop(t, os.Kill, false)
+	verifyBinary(t, binary, filepath.Join(dir, "state"), "", 0)
 	tr.CloseIdleConnections()
 	restarted := startProcess(t, binary, path, binaryKey)
 	restarted.ready(t)
@@ -281,7 +316,95 @@ func TestBinaryPersistence(t *testing.T) {
 	for _, token := range []string{ended.Token, endedRoot.Token} {
 		request(t, client, address, "POST", "/mcp", token, `{}`, 401)
 	}
+	verifyBinary(t, binary, filepath.Join(dir, "state"), "", 0)
 	restarted.stop(t, syscall.SIGTERM, true)
+	stateDir := filepath.Join(dir, "state")
+	report, err := audit.Verify(stateDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := fmt.Sprintf("%d:%s", report.LastSeq, report.LastHash)
+	verifyBinary(t, binary, stateDir, checkpoint, 0)
+	auditFiles, err := filepath.Glob(filepath.Join(stateDir, "audit", "*.log"))
+	if err != nil || len(auditFiles) == 0 {
+		t.Fatal("audit missing")
+	}
+	lastFile := auditFiles[len(auditFiles)-1]
+	contents, err := os.ReadFile(lastFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// R19b: a writer can forge a valid chain, but cannot match an earlier checkpoint.
+	lines := bytes.Split(bytes.TrimSuffix(contents, []byte{'\n'}), []byte{'\n'})
+	if len(lines) < 3 {
+		t.Fatal("need a middle record to forge")
+	}
+	prev := ""
+	for i := len(lines) / 2; i < len(lines); i++ {
+		var record audit.Record
+		if err := json.Unmarshal(lines[i][65:], &record); err != nil {
+			t.Fatal(err)
+		}
+		if i == len(lines)/2 {
+			record.Run = "forged-run"
+		} else {
+			record.Prev = prev
+		}
+		body, err := json.Marshal(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prev = fmt.Sprintf("%x", sha256.Sum256(body))
+		lines[i] = append([]byte(prev+" "), body...)
+	}
+	forged := append(bytes.Join(lines, []byte{'\n'}), '\n')
+	if err := os.WriteFile(lastFile, forged, 0600); err != nil {
+		t.Fatal(err)
+	}
+	verifyBinary(t, binary, stateDir, "", 0)
+	verifyBinary(t, binary, stateDir, checkpoint, 1)
+	// Restore the original chain so the cut independently tests the same checkpoint.
+	if err := os.WriteFile(lastFile, contents, 0600); err != nil {
+		t.Fatal(err)
+	}
+	previous := bytes.LastIndexByte(contents[:len(contents)-1], '\n') + 1
+	if err := os.Truncate(lastFile, int64(previous+(len(contents)-previous)/2)); err != nil {
+		t.Fatal(err)
+	}
+	if output := verifyBinary(t, binary, stateDir, "", 0); !strings.Contains(output, "unfinished") {
+		t.Fatal("missing unfinished note")
+	}
+	verifyBinary(t, binary, stateDir, checkpoint, 1)
+	recovered := startProcess(t, binary, path, binaryKey)
+	recovered.ready(t)
+	recovered.stop(t, syscall.SIGTERM, true)
+	verifyBinary(t, binary, stateDir, "", 0)
+	for _, name := range auditFiles {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, value := range []string{binaryKey, binaryPrincipal, binaryArgument, root.Token, child.Token, after.Token, ended.Token, endedRoot.Token} {
+			if bytes.Contains(data, []byte(value)) {
+				t.Fatal("private value in finished audit file")
+			}
+		}
+	}
+	goodAudit, err := os.ReadFile(lastFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lastFile, append(goodAudit, []byte("damage\n")...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	badAudit := startProcess(t, binary, path, binaryKey)
+	badAudit.wait(t)
+	if badAudit.err == nil || !strings.Contains(badAudit.logs.String(), filepath.Base(lastFile)) {
+		t.Fatal("audit damage not named at startup")
+	}
+	if err := os.WriteFile(lastFile, goodAudit, 0600); err != nil {
+		t.Fatal(err)
+	}
 	// Complete, newline-terminated damage must not be treated as an unfinished tail.
 	files, err := filepath.Glob(filepath.Join(dir, "state", "*.run"))
 	if err != nil || len(files) == 0 {
@@ -351,5 +474,67 @@ func TestListenFailure(t *testing.T) {
 		if !strings.Contains(logs.String(), want) {
 			t.Fatalf("listen diagnostic missing %q", want)
 		}
+	}
+}
+
+func verifyBinary(t *testing.T, binary, dir, checkpoint string, want int) string {
+	t.Helper()
+	args := []string{"audit", "verify"}
+	if checkpoint != "" {
+		args = append(args, "-expect", checkpoint)
+	}
+	cmd := exec.Command(binary, append(args, dir)...)
+	cmd.Env = []string{}
+	output, err := cmd.CombinedOutput()
+	code := 0
+	if err != nil {
+		exit, ok := err.(*exec.ExitError)
+		if !ok {
+			t.Fatal(err)
+		}
+		code = exit.ExitCode()
+	}
+	if code != want {
+		t.Fatalf("verify exit=%d want=%d: %s", code, want, output)
+	}
+	if code == 0 {
+		for _, label := range []string{"files:", "records:", "first seq:", "last seq:", "last hash:"} {
+			if !bytes.Contains(output, []byte(label)) {
+				t.Fatal("missing verification summary")
+			}
+		}
+	}
+	return string(output)
+}
+
+func TestVerifyUsageAndArchivedPrefix(t *testing.T) {
+	t.Parallel()
+	for _, args := range [][]string{nil, {"other"}, {"verify"}, {"verify", "one", "two"}, {"verify", "-expect", "invalid", "state"}, {"verify", "-expect", "0:" + strings.Repeat("a", 64), "state"}, {"verify", "-unknown", "state"}} {
+		var out bytes.Buffer
+		if code := verifyCommand(args, &out, &out); code != 2 {
+			t.Fatalf("usage exit=%d", code)
+		}
+	}
+	dir := t.TempDir()
+	var out bytes.Buffer
+	if code := verifyCommand([]string{"verify", dir}, &out, &out); code != 1 || !strings.Contains(out.String(), "no audit files") {
+		t.Fatal("missing audit accepted")
+	}
+	l, err := audit.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Append(audit.Record{Event: "run_started", Run: "run", Agent: "agent"}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(dir, "audit", "00000001.log"), filepath.Join(dir, "audit", "00000002.log")); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if code := verifyCommand([]string{"verify", dir}, &out, &out); code != 0 || !strings.Contains(out.String(), "Earlier audit files are missing.") {
+		t.Fatalf("archived prefix: %d %s", code, out.String())
 	}
 }

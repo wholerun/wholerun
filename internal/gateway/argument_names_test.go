@@ -105,7 +105,7 @@ func TestPublishedArgumentPathsHTTP(t *testing.T) {
 			remote := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, Logger: quiet}))
 			defer remote.Close()
 			cfg := &settings.Settings{Servers: map[string]settings.Server{"shop": {URL: remote.URL}}, Tools: map[string]settings.Tool{"shop/refund": {Server: "shop", Name: "refund", AgentName: "shop__refund", Rule: tc.rule}}}
-			g, err := New(context.Background(), cfg, nil, testKey, nil)
+			g, err := New(context.Background(), cfg, nil, nil, testKey, nil)
 			if err == nil {
 				g.Close()
 				t.Fatal("startup accepted invalid argument names")

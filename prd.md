@@ -89,7 +89,7 @@ One file. The names may change in M1, but the size target may not.
 - **R19** An audit log records each decision with its rule and run, in the documented hash-chained format, and `wholerun audit verify <state directory>` checks it, without the settings file or any secret. It holds no principal, argument, result, record ID, or token.
 - **R19a** An allowed call is recorded and synced before it is sent. Refusals and outcomes are written before the reply but not synced on their own: they survive a killed process, but the last few could be lost in a power cut. After a failed audit write, every further call is refused until a restart, and a result not yet released is withheld.
 - **R19b** The chain shows accidental damage and careless edits. It does not stop someone who can write the files: they can rebuild the chain, or cut records off the end. `verify` can check against a sequence number and hash noted earlier, which shows both. The docs never call it tamper-proof.
-- **R19c** Files are at most 64 MiB each and are never deleted by wholerun. Each root run can record 100,000 calls. After that its calls are refused without a record. The count restarts with the gateway. The docs say how much disk this can use.
+- **R19c** Files are at most 64 MiB each and are never deleted by wholerun. Each root run can record 100,000 calls and refused sub-agent requests. After that both are refused without a record. The count restarts with the gateway. The docs say how much disk this can use.
 
 ## 5. Pass or fail
 

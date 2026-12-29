@@ -130,7 +130,7 @@ func (g *Gateway) call(ctx context.Context, token, full string, info state.Info,
 	configured := g.settings.Tools[full]
 	encoded, admission, err := g.prepareArguments(full, configured, args)
 	if err != nil {
-		return g.callRefusal(configured, info.ID, "arguments", err)
+		return g.decisionRefusal(full, info, "arguments", err, false)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
@@ -139,31 +139,37 @@ func (g *Gateway) call(ctx context.Context, token, full string, info state.Info,
 	session, err := g.servers[configured.Server].connect(connectCtx, &wire)
 	connectCancel()
 	if err != nil {
-		return g.callRefusal(configured, info.ID, "connect", err)
+		return g.decisionRefusal(full, info, "connect", err, false)
 	}
 	// R8b, R13a: a fresh session and catalog avoid header recovery retrying a sent call.
 	defer session.Close()
 	for _, err := range session.Tools(ctx, nil) {
 		if err != nil {
-			return g.callRefusal(configured, info.ID, "catalog", err)
+			return g.decisionRefusal(full, info, "catalog", err, false)
 		}
 	}
 	// R5, R12, R14: the entire admission is durable before the only send.
 	if err := g.store.Admit(token, admission); err != nil {
-		return g.callRefusal(configured, info.ID, stateCategory(err), err)
+		return g.decisionRefusal(full, info, stateCategory(err), err, false)
+	}
+	if g.decision("call", "allowed", full, checkedRules(configured.Rule), info, true) != nil {
+		return g.auditRefusal(full, info, false)
 	}
 	result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: configured.Name, Arguments: json.RawMessage(encoded)})
 	if err != nil {
-		return g.callRefusal(configured, info.ID, responseCategory(err), err)
+		return g.decisionRefusal(full, info, responseCategory(err), err, true)
 	}
 	remembered, err := checkResult(configured.Rule, info.Principal, result, &wire)
 	if err != nil {
 		// Result errors contain only fixed categories, never result values.
-		return g.callRefusal(configured, info.ID, err.Error(), err)
+		return g.decisionRefusal(full, info, err.Error(), err, true)
 	}
 	// R14: even an empty set proves the run still lives before anything is released.
 	if err := g.store.Remember(token, stateValues(remembered)); err != nil {
-		return g.callRefusal(configured, info.ID, "remember", err)
+		return g.decisionRefusal(full, info, "remember", err, true)
+	}
+	if g.decision("outcome", "released", full, "", info, false) != nil {
+		return g.auditRefusal(full, info, true)
 	}
 	return &mcp.CallToolResult{Content: result.Content, StructuredContent: result.StructuredContent, IsError: result.IsError}, nil
 }

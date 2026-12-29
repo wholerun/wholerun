@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"wholerun.dev/internal/testprocess"
 )
 
 // ledgerEntry records acknowledged effects independently of the state files.
@@ -44,9 +46,17 @@ func TestProcessLock(t *testing.T) {
 		other.Close()
 		t.Fatal("second store opened")
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestProcessLock$")
-	cmd.Env = append(os.Environ(), "WHOLERUN_LOCK_CHILD=1", "WHOLERUN_STATE="+s.dir)
-	must(t, cmd.Run())
+	for attempt := range 3 {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestProcessLock$")
+		cmd.Env = append(os.Environ(), "WHOLERUN_LOCK_CHILD=1", "WHOLERUN_STATE="+s.dir)
+		output, err := cmd.CombinedOutput()
+		if err != nil && cmd.ProcessState != nil && attempt < 2 && testprocess.DiedBeforeRunning(cmd, string(output)) {
+			t.Log("the race detector crashed a launch; trying again")
+			continue
+		}
+		must(t, err)
+		break
+	}
 }
 
 func TestCrash(t *testing.T) {
@@ -67,64 +77,72 @@ func TestCrash(t *testing.T) {
 			must(t, os.WriteFile(ledger, nil, 0600))
 			previousCount := 0
 			for iteration := range 20 {
-				cmd := exec.Command(os.Args[0], "-test.run=^TestCrash$")
-				cmd.Env = append(os.Environ(), "WHOLERUN_CRASH_CHILD=1", "WHOLERUN_STATE="+dir, "WHOLERUN_LEDGER="+ledger, "WHOLERUN_TOKEN="+token, "WHOLERUN_EPOCH="+strconv.Itoa(iteration))
-				stdout, err := cmd.StdoutPipe()
-				must(t, err)
-				var stderr bytes.Buffer
-				cmd.Stderr = &stderr
-				must(t, cmd.Start())
-				ready := make(chan struct{})
-				finished := make(chan int, 1)
-				go func() {
-					scan := bufio.NewScanner(stdout)
-					pending := 0
-					announced := false
-					for scan.Scan() {
-						switch scan.Text() {
-						case "ready":
-							if !announced {
-								close(ready)
-								announced = true
+				for attempt := 0; ; attempt++ {
+					cmd := exec.Command(os.Args[0], "-test.run=^TestCrash$")
+					cmd.Env = append(os.Environ(), "WHOLERUN_CRASH_CHILD=1", "WHOLERUN_STATE="+dir, "WHOLERUN_LEDGER="+ledger, "WHOLERUN_TOKEN="+token, "WHOLERUN_EPOCH="+strconv.Itoa(iteration))
+					stdout, err := cmd.StdoutPipe()
+					must(t, err)
+					var stderr, output bytes.Buffer
+					cmd.Stderr = &stderr
+					must(t, cmd.Start())
+					ready := make(chan struct{})
+					finished := make(chan int, 1)
+					go func() {
+						scan := bufio.NewScanner(io.TeeReader(stdout, &output))
+						pending := 0
+						announced := false
+						for scan.Scan() {
+							switch scan.Text() {
+							case "ready":
+								if !announced {
+									close(ready)
+									announced = true
+								}
+							case "+":
+								pending++
+							case "-":
+								pending--
 							}
-						case "+":
-							pending++
-						case "-":
-							pending--
 						}
+						finished <- pending
+					}()
+					// The wait only catches a hang, so it is long: a busy disk can make
+					// the first sync slow. A worker that exits early is reported at once.
+					select {
+					case <-ready:
+					case pending := <-finished:
+						err := cmd.Wait()
+						if attempt < 2 && testprocess.DiedBeforeRunning(cmd, output.String()+stderr.String()) {
+							t.Log("the race detector crashed a launch; trying again")
+							continue
+						}
+						t.Fatalf("round %d: worker stopped before its first save: %v, %d pending, stderr %q", iteration, err, pending, stderr.String())
+					case <-time.After(time.Minute):
+						_ = cmd.Process.Kill()
+						t.Fatalf("round %d: no save within a minute: %v, stderr %q", iteration, cmd.Wait(), stderr.String())
 					}
-					finished <- pending
-				}()
-				// The wait only catches a hang, so it is long: a busy disk can make
-				// the first sync slow. A worker that exits early is reported at once.
-				select {
-				case <-ready:
-				case pending := <-finished:
-					t.Fatalf("round %d: worker stopped before its first save: %v, %d pending, stderr %q", iteration, cmd.Wait(), pending, stderr.String())
-				case <-time.After(time.Minute):
-					_ = cmd.Process.Kill()
-					t.Fatalf("round %d: no save within a minute: %v, stderr %q", iteration, cmd.Wait(), stderr.String())
+					// This timer chooses the crash instant; it does not synchronize worker operations.
+					timer := time.NewTimer(time.Duration(2+(iteration*7)%19) * time.Millisecond)
+					<-timer.C
+					must(t, cmd.Process.Signal(syscall.SIGKILL))
+					err = cmd.Wait()
+					if err == nil {
+						t.Fatal("worker exited without kill")
+					}
+					pending := <-finished
+					if pending > 0 {
+						landed.Add(1)
+					}
+					s, err = Open(dir, time.Hour)
+					must(t, err)
+					count := checkLedger(t, s, token, info, ledger)
+					if count > previousCount {
+						acknowledgedRounds.Add(1)
+					}
+					previousCount = count
+					must(t, s.Close())
+					break
 				}
-				// This timer chooses the crash instant; it does not synchronize worker operations.
-				timer := time.NewTimer(time.Duration(2+(iteration*7)%19) * time.Millisecond)
-				<-timer.C
-				must(t, cmd.Process.Signal(syscall.SIGKILL))
-				err = cmd.Wait()
-				if err == nil {
-					t.Fatal("worker exited without kill")
-				}
-				pending := <-finished
-				if pending > 0 {
-					landed.Add(1)
-				}
-				s, err = Open(dir, time.Hour)
-				must(t, err)
-				count := checkLedger(t, s, token, info, ledger)
-				if count > previousCount {
-					acknowledgedRounds.Add(1)
-				}
-				previousCount = count
-				must(t, s.Close())
 			}
 		})
 	}
@@ -388,34 +406,42 @@ func TestCrashAdmission(t *testing.T) {
 			s := openTest(t)
 			token, _ := startTest(t, s)
 			must(t, s.Close())
-			cmd := exec.Command(os.Args[0], "-test.run=^TestCrashAdmission$")
-			cmd.Env = append(os.Environ(), "WHOLERUN_ADMISSION_STAGE="+stage, "WHOLERUN_STATE="+s.dir, "WHOLERUN_TOKEN="+token)
-			stdout, err := cmd.StdoutPipe()
-			must(t, err)
-			stdin, err := cmd.StdinPipe()
-			must(t, err)
-			defer stdin.Close()
-			var stderr bytes.Buffer
-			cmd.Stderr = &stderr
-			must(t, cmd.Start())
-			t.Cleanup(func() { _ = cmd.Process.Kill() })
-			ready := make(chan bool, 1)
-			go func() {
-				scan := bufio.NewScanner(stdout)
-				ready <- scan.Scan() && scan.Text() == "ready"
-			}()
-			select {
-			case ok := <-ready:
-				if !ok {
-					t.Fatalf("worker stopped before boundary: %v, stderr %q", cmd.Wait(), stderr.String())
+			for attempt := 0; ; attempt++ {
+				cmd := exec.Command(os.Args[0], "-test.run=^TestCrashAdmission$")
+				cmd.Env = append(os.Environ(), "WHOLERUN_ADMISSION_STAGE="+stage, "WHOLERUN_STATE="+s.dir, "WHOLERUN_TOKEN="+token)
+				stdout, err := cmd.StdoutPipe()
+				must(t, err)
+				stdin, err := cmd.StdinPipe()
+				must(t, err)
+				defer stdin.Close()
+				var stderr, output bytes.Buffer
+				cmd.Stderr = &stderr
+				must(t, cmd.Start())
+				t.Cleanup(func() { _ = cmd.Process.Kill() })
+				ready := make(chan bool, 1)
+				go func() {
+					scan := bufio.NewScanner(io.TeeReader(stdout, &output))
+					ready <- scan.Scan() && scan.Text() == "ready"
+				}()
+				select {
+				case ok := <-ready:
+					if !ok {
+						err := cmd.Wait()
+						if attempt < 2 && testprocess.DiedBeforeRunning(cmd, output.String()+stderr.String()) {
+							t.Log("the race detector crashed a launch; trying again")
+							continue
+						}
+						t.Fatalf("worker stopped before boundary: %v, stderr %q", err, stderr.String())
+					}
+				case <-time.After(time.Minute):
+					_ = cmd.Process.Kill()
+					t.Fatalf("worker hung before boundary: %v, stderr %q", cmd.Wait(), stderr.String())
 				}
-			case <-time.After(time.Minute):
-				_ = cmd.Process.Kill()
-				t.Fatalf("worker hung before boundary: %v, stderr %q", cmd.Wait(), stderr.String())
-			}
-			must(t, cmd.Process.Signal(syscall.SIGKILL))
-			if err := cmd.Wait(); err == nil {
-				t.Fatal("worker exited without kill")
+				must(t, cmd.Process.Signal(syscall.SIGKILL))
+				if err := cmd.Wait(); err == nil {
+					t.Fatal("worker exited without kill")
+				}
+				break
 			}
 			reopened, err := Open(s.dir, time.Hour)
 			must(t, err)

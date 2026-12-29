@@ -11,6 +11,8 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -36,11 +38,15 @@ type Gateway struct {
 	servers       map[string]*upstream
 	tools         map[string]*mcp.Tool
 	argumentNames map[string]map[string]json.RawMessage
+	audit         AuditWriter
+	auditMu       sync.Mutex
+	auditFailed   atomic.Bool
+	callCap       uint64
 	origin        *http.CrossOriginProtection
 }
 
 // New checks the remote catalog before any listener accepts runs.
-func New(ctx context.Context, cfg *settings.Settings, store *state.Store, startKey string, log *slog.Logger) (*Gateway, error) {
+func New(ctx context.Context, cfg *settings.Settings, store *state.Store, auditLog AuditWriter, startKey string, log *slog.Logger) (*Gateway, error) {
 	invalidCharacter := strings.ContainsFunc(startKey, func(r rune) bool {
 		return unicode.IsControl(r) || unicode.IsSpace(r)
 	})
@@ -52,6 +58,8 @@ func New(ctx context.Context, cfg *settings.Settings, store *state.Store, startK
 	}
 	g := &Gateway{
 		settings:      cfg,
+		audit:         auditLog,
+		callCap:       100000,
 		store:         store,
 		startHash:     sha256.Sum256([]byte(startKey)),
 		log:           log,
@@ -116,11 +124,15 @@ func New(ctx context.Context, cfg *settings.Settings, store *state.Store, startK
 			g.tools[full] = exposed
 		}
 	}
+	if auditLog == nil {
+		return nil, errors.New("audit writer required")
+	}
 	g.origin = http.NewCrossOriginProtection()
 	success = true
 	return g, nil
 }
 
+// Close releases upstream idle connections after serving stops.
 func (g *Gateway) Close() {
 	for _, u := range g.servers {
 		u.transport.CloseIdleConnections()
