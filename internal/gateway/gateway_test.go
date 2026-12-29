@@ -61,6 +61,7 @@ type fixture struct {
 	args        []string
 	sessions    []string
 	hook        func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error)
+	requests    atomic.Int64
 	fault       atomic.Int32
 	redirects   atomic.Int32
 	destination *httptest.Server
@@ -80,7 +81,7 @@ func newPolicyFixture(t *testing.T, lifetime time.Duration, hook func(context.Co
 	return newShopFixture(t, lifetime, hook, policy, true)
 }
 
-func newShopFixture(t *testing.T, lifetime time.Duration, hook func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error), policy map[string]settings.Rule, jsonResponse bool) *fixture {
+func newShopFixture(t *testing.T, lifetime time.Duration, hook func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error), policy map[string]settings.Rule, jsonResponse bool, schemas ...map[string]any) *fixture {
 	t.Helper()
 	f := &fixture{hook: hook}
 	server := mcp.NewServer(
@@ -92,10 +93,16 @@ func newShopFixture(t *testing.T, lifetime time.Duration, hook func(context.Cont
 		},
 	)
 	for _, name := range []string{"refund", "lookup", "hidden", "read_page", "send_email"} {
+		schema := map[string]any{"type": "object", "properties": map[string]any{
+			"order_id": map[string]any{}, "amount_cents": map[string]any{}, "note": map[string]any{}, "count": map[string]any{},
+		}}
+		if len(schemas) != 0 {
+			schema = schemas[0]
+		}
 		server.AddTool(&mcp.Tool{
 			Name:         name,
 			Description:  "description for " + name,
-			InputSchema:  map[string]any{"type": "object"},
+			InputSchema:  schema,
 			OutputSchema: map[string]any{"type": "object"},
 			Meta:         mcp.Meta{"private": "metadata"},
 		}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -128,6 +135,7 @@ func newShopFixture(t *testing.T, lifetime time.Duration, hook func(context.Cont
 	}))
 	t.Cleanup(f.destination.Close)
 	f.remote = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.requests.Add(1)
 		if r.URL.Path == "/redirected" {
 			f.redirects.Add(1)
 			http.Error(w, "unexpected redirect", 500)

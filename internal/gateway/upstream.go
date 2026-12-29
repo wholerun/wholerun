@@ -99,13 +99,20 @@ func stateValues(values []rules.Value) []state.Value {
 	return out
 }
 
-func prepareArguments(full string, configured settings.Tool, args json.RawMessage) ([]byte, state.Call, error) {
+func (g *Gateway) prepareArguments(full string, configured settings.Tool, args json.RawMessage) ([]byte, state.Call, error) {
 	if len(args) == 0 {
 		args = json.RawMessage(`{}`)
 	}
 	value, err := strictjson.Decode(args)
 	if _, ok := value.(map[string]any); err != nil || !ok {
 		return nil, state.Call{}, errors.New(argumentsRefusal)
+	}
+	if names := g.argumentNames[full]; names != nil {
+		for name := range value.(map[string]any) {
+			if _, ok := names[name]; !ok {
+				return nil, state.Call{}, errors.New(argumentsRefusal)
+			}
+		}
 	}
 	admission, err := rules.Arguments(full, configured.Rule, value)
 	if err != nil {
@@ -121,7 +128,7 @@ func prepareArguments(full string, configured settings.Tool, args json.RawMessag
 
 func (g *Gateway) call(ctx context.Context, token, full string, info state.Info, args json.RawMessage) (*mcp.CallToolResult, error) {
 	configured := g.settings.Tools[full]
-	encoded, admission, err := prepareArguments(full, configured, args)
+	encoded, admission, err := g.prepareArguments(full, configured, args)
 	if err != nil {
 		return g.callRefusal(configured, info.ID, "arguments", err)
 	}

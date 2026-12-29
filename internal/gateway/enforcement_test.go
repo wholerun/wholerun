@@ -992,3 +992,148 @@ func TestAdmissionCategories(t *testing.T) {
 		})
 	}
 }
+
+// R8b: the shop's struct decoder must not spend or select a different value.
+func TestFoldedArgumentKeysHTTP(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, field, extra string
+		nested, id, inner  bool
+	}{
+		{"sum-capitals", "amount_cents", "AMOUNT_CENTS", false, false, false},
+		{"sum-unicode", "amount_cents", `amount_cent\u017f`, false, false, false},
+		{"sum-kelvin", "kents", `\u212Aents`, false, false, false},
+		{"sum-ascii", "amountCents", "amountcents", false, false, false},
+		{"seen-per-unicode", "orders", `order\u017f`, false, true, false},
+		{"seen-per-ascii", "orderID", "orderid", false, true, false},
+		{"nested-unicode", "details", `detail\u017f`, true, false, false},
+		{"nested-ascii", "Details", "details", true, false, false},
+		{"nested-path", "details", "AMOUNT_CENTS", true, false, true},
+	} {
+		for _, variant := range []string{"attack", "plain", "note", "unruled"} {
+			t.Run(tc.name+"/"+variant, func(t *testing.T) {
+				t.Parallel()
+				type values struct {
+					Snake  int64  `json:"amount_cents"`
+					Camel  int64  `json:"amountCents"`
+					Kents  int64  `json:"kents"`
+					Orders string `json:"orders"`
+					ID     string `json:"orderID"`
+				}
+				var mu sync.Mutex
+				total := int64(0)
+				foreign := false
+				p := policy()
+				r := p["refund"]
+				if tc.id {
+					r.Seen[0].Path = settings.Path{tc.field}
+					r.Limit.Per = settings.Path{tc.field}
+				} else if tc.nested {
+					r.Limit.Sum = settings.Path{tc.field, "amount_cents"}
+				} else {
+					r.Limit.Sum = settings.Path{tc.field}
+				}
+				if variant == "unruled" {
+					r = settings.Rule{}
+				}
+				p["refund"] = r
+				var extraName string
+				if err := json.Unmarshal([]byte(`"`+tc.extra+`"`), &extraName); err != nil {
+					t.Fatal("invalid test name")
+				}
+				properties := map[string]any{"order_id": map[string]any{}, "amount_cents": map[string]any{}, "note": map[string]any{}, tc.field: map[string]any{}}
+				if !tc.inner {
+					properties[extraName] = map[string]any{}
+				}
+				if tc.nested {
+					fields := map[string]any{"amount_cents": map[string]any{}}
+					if tc.inner {
+						fields[extraName] = map[string]any{}
+					}
+					properties[tc.field] = map[string]any{"type": "object", "properties": fields}
+				}
+				f := newShopFixture(t, time.Hour, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					if req.Params.Name == "lookup" {
+						return orderResult("shown-order"), nil
+					}
+					var v values
+					if tc.nested {
+						var nested struct {
+							Details values `json:"details"`
+						}
+						if err := json.Unmarshal(req.Params.Arguments, &nested); err != nil {
+							return nil, err
+						}
+						v = nested.Details
+					} else if err := json.Unmarshal(req.Params.Arguments, &v); err != nil {
+						return nil, err
+					}
+					amount := v.Snake + v.Camel + v.Kents
+					id := "shown-order"
+					if tc.id {
+						amount = 1
+						id = v.Orders + v.ID
+					}
+					mu.Lock()
+					total += amount
+					foreign = foreign || id != "shown-order"
+					mu.Unlock()
+					return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
+				}, p, true, map[string]any{"type": "object", "properties": properties})
+				root := f.start(t, "shop/lookup", "shop/refund")
+				c := f.client(t, root.Token)
+				callTool(t, c, "lookup", nil, false)
+				base := `"` + tc.field + `":1`
+				bad := `9000`
+				if tc.id {
+					base = `"amount_cents":1,"` + tc.field + `":"shown-order"`
+					bad = `"unseen-order"`
+				}
+				if tc.nested {
+					base = `"` + tc.field + `":{"amount_cents":1}`
+					bad = `{"amount_cents":9000}`
+				}
+				if !tc.id {
+					first := strings.Replace(base, ":1", ":9000", 1)
+					callTool(t, c, "refund", json.RawMessage(`{"order_id":"shown-order",`+first+`}`), false)
+				}
+				extra := ""
+				if variant == "attack" || variant == "unruled" {
+					if tc.inner {
+						base = `"details":{"amount_cents":1,"` + tc.extra + `":9000}`
+					} else {
+						extra = `,"` + tc.extra + `":` + bad
+					}
+				}
+				if variant == "note" {
+					extra = `,"note":"harmless"`
+				}
+
+				result, err := c.CallTool(context.Background(), &mcp.CallToolParams{Name: "shop__refund", Arguments: json.RawMessage(`{"order_id":"shown-order",` + base + extra + `}`)})
+				if err != nil {
+					t.Fatal("refund exchange failed")
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if variant != "unruled" && (total > 10000 || foreign) {
+					t.Errorf("shop ledger violated: total=%d, unseen=%v", total, foreign)
+				}
+				if variant == "attack" && !result.IsError {
+					t.Error("ambiguous arguments accepted")
+				}
+				if variant != "attack" && result.IsError {
+					t.Error("allowed arguments refused")
+				}
+				if variant == "attack" {
+					want := int64(9000)
+					if tc.id {
+						want = 0
+					}
+					if total != want || foreign {
+						t.Error("refused arguments changed shop ledger")
+					}
+				}
+			})
+		}
+	}
+}

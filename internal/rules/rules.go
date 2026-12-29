@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 
 	"wholerun.dev/internal/settings"
 	"wholerun.dev/internal/strictjson"
@@ -31,7 +32,7 @@ var integer = regexp.MustCompile(`^-?(0|[1-9][0-9]*)$`)
 func Arguments(fullName string, rule settings.Rule, arguments any) (Admission, error) {
 	var admission Admission
 	for _, seen := range rule.Seen {
-		values, ok := resolve(arguments, seen.Path)
+		values, ok := argument(arguments, seen.Path)
 		if !ok || len(values) != 1 || !identity(values[0]) {
 			return Admission{}, errors.New("seen: unreadable argument")
 		}
@@ -44,7 +45,7 @@ func Arguments(fullName string, rule settings.Rule, arguments any) (Admission, e
 	if rule.Limit == nil {
 		return admission, nil
 	}
-	values, ok := resolve(arguments, rule.Limit.Sum)
+	values, ok := argument(arguments, rule.Limit.Sum)
 	if !ok || len(values) != 1 {
 		return Admission{}, errors.New("limit.sum: unreadable argument")
 	}
@@ -55,7 +56,7 @@ func Arguments(fullName string, rule settings.Rule, arguments any) (Admission, e
 	}
 	key := []any{fullName}
 	if rule.Limit.Per != nil {
-		values, ok = resolve(arguments, rule.Limit.Per)
+		values, ok = argument(arguments, rule.Limit.Per)
 		if !ok || len(values) != 1 || !identity(values[0]) {
 			return Admission{}, errors.New("limit.per: unreadable argument")
 		}
@@ -68,6 +69,25 @@ func Arguments(fullName string, rule settings.Rule, arguments any) (Admission, e
 	}
 	admission.LimitKey, admission.Amount = string(encoded), amount
 	return admission, nil
+}
+
+// Argument paths reject aliases because struct decoders can fold keys differently (R8b).
+func argument(value any, path settings.Path) ([]any, bool) {
+	for _, part := range path {
+		if object, ok := value.(map[string]any); ok {
+			for key := range object {
+				if key != part && strings.EqualFold(key, part) {
+					return nil, false
+				}
+			}
+		}
+		found, ok := resolve(value, settings.Path{part})
+		if !ok || len(found) != 1 {
+			return nil, false
+		}
+		value = found[0]
+	}
+	return []any{value}, true
 }
 
 func whole(n json.Number) (int64, bool) {

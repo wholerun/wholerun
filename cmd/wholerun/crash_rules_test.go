@@ -125,7 +125,7 @@ func TestBinaryRulesCrash(t *testing.T) {
 			quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
 			shop := mcp.NewServer(&mcp.Implementation{Name: "crash-shop", Version: "1"}, &mcp.ServerOptions{Logger: quiet, SupportedProtocolVersions: []string{"2025-11-25"}})
 			for _, name := range []string{"lookup", "refund", "read_page", "use_order"} {
-				shop.AddTool(&mcp.Tool{Name: name, InputSchema: map[string]any{"type": "object"}}, ledger.call)
+				shop.AddTool(&mcp.Tool{Name: name, InputSchema: map[string]any{"type": "object", "properties": map[string]any{"order_id": map[string]any{}, "amount_cents": map[string]any{}}}}, ledger.call)
 			}
 			handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return shop }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, Logger: quiet})
 			remote := httptest.NewServer(handler)
