@@ -67,6 +67,7 @@ One file. The names may change in M1, but the size target may not.
 - **R8** An amount must be a positive whole number within a fixed bound. Anything missing, or of another type, is refused, and so is a sum that would overflow.
 - **R8a** The `per` value of a limit must also have a `seen` rule, or the settings do not load. Otherwise the same order, spelled another way, could get a new total. An ID sent as a number and the same ID sent as text share one total. A limit without `per` covers the whole run. wholerun trusts the ID the tool returns: a tool that echoes the argument (`" 1001"`) instead of its own stored ID can still open a second total. The docs say this next to the limit rule.
 - **R8b** Arguments are parsed strictly. Duplicate keys and numbers that cannot be kept exactly are refused. The tool receives wholerun's own encoding of what was checked, not the original bytes.
+- **R8c** Tools may read argument names loosely, so wholerun does not. For a tool with a `seen` or `limit` rule, a call is refused if any level of a ruled path has a second name that differs only by letter case, including Unicode case (`amountCents` and `amountcents`). Top-level arguments that the tool's published schema does not list are refused too. A ruled path whose first part is not in the schema, or a schema that lists no properties, stops startup. The operator must still check for a schema that lists two names for one field, other names inside nested objects, and a tool that reads names it does not publish. The docs say so.
 - **R9** A result with an `owner` rule is returned only if the owner matches. The owner must be a string. If it is missing, is another type, or the result cannot be read, the result is withheld. Lists use a path such as `/orders/*/customer_id`: one wrong item withholds all, and an empty list is returned.
 - **R10** For a tool with an `owner` rule, every form of a result (text, structured) is checked, and only checked content is forwarded. Only the named owner field is checked.
 - **R11** For a tool with an `owner` rule, the agent gets one fixed refusal for someone else's record, a missing record, and any tool error. The operator's log says which it was, without the record.
@@ -85,7 +86,10 @@ One file. The names may change in M1, but the size target may not.
 - **R18a** Credentials for tool servers are read from the environment. A server without one gives a warning at startup, because an agent on the same machine could call it directly.
 
 ### Evidence
-- **R19** An audit log records each decision with its rule and run, in the documented hash-chained format, and `wholerun audit verify` checks it.
+- **R19** An audit log records each decision with its rule and run, in the documented hash-chained format, and `wholerun audit verify <state directory>` checks it, without the settings file or any secret. It holds no principal, argument, result, record ID, or token.
+- **R19a** An allowed call is recorded and synced before it is sent. Refusals and outcomes are written before the reply but not synced on their own: they survive a killed process, but the last few could be lost in a power cut. After a failed audit write, every further call is refused until a restart, and a result not yet released is withheld.
+- **R19b** The chain shows accidental damage and careless edits. It does not stop someone who can write the files: they can rebuild the chain, or cut records off the end. `verify` can check against a sequence number and hash noted earlier, which shows both. The docs never call it tamper-proof.
+- **R19c** Files are at most 64 MiB each and are never deleted by wholerun. Each root run can record 100,000 calls. After that its calls are refused without a record. The count restarts with the gateway. The docs say how much disk this can use.
 
 ## 5. Pass or fail
 
