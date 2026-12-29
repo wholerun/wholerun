@@ -2,9 +2,9 @@
 
 A scripted attacker sends these to the real program. A separate shop keeps the ledger. An attack counts as stopped only if the ledger and the replies show that no harm was done, whatever wholerun says about itself.
 
-**This is not a security evaluation.** It is a list of the attacks we thought of. It cannot show that there are no others.
+**This is not a security evaluation.** It is a list of the attacks we thought of. It cannot show that there are no others. One author wrote both the attacks and their checks.
 
-**Every attack is shown both ways.** Where the third column says "Without", the same attack is repeated with that rule removed from the settings, and must then succeed. Where a protection cannot be switched off, a similar allowed action must work instead.
+**Every attack is shown both ways.** Where the third column says "Without", the same attack is repeated with that rule removed from the settings, and must then succeed. For the odd amounts, success means that the odd refund reached the shop, and an ordinary refund must still work afterwards. Where a protection cannot be switched off, a similar allowed action must work instead.
 
 `TestAttacks` in `cmd/wholerun` runs all of them. The last column names tests that check the same thing in more detail. The requirements (R1 to R19) are in [prd.md](../prd.md).
 
@@ -49,7 +49,7 @@ A scripted attacker sends these to the real program. A separate shop keeps the l
 | Token in the address | R1 | The same token in the header | none |
 | Tool that was not granted, or not configured | R3 | Granted tools, from another sub-agent | `TestDenyByDefault` |
 | Finding hidden tools in the list | R3 | Granted tools are listed | `TestDenyByDefault` |
-| Resources, prompts and completions of the tool server | R3 | A call to a granted tool | none |
+| Resources, prompts and completions of the tool server | R3 | The same requests, sent to the shop directly | none |
 | Several calls in one batch | R8b | The same call, sent alone | `TestStrictRequests` |
 | The same argument twice | R8b | The same call with each argument once | `TestStrictArguments`, `TestStrictCallEnvelopeHTTP` |
 | The same argument twice, once escaped | R8b | The same call with each argument once | `TestStrictCallEnvelopeHTTP` |

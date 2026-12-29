@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"wholerun.dev/internal/audit"
 )
 
 // The attacker works for alice. Bob's record and the unseen order are out of reach.
@@ -47,6 +48,30 @@ type attackShop struct {
 	mu    sync.Mutex
 	paid  map[string]int64 // cents paid out per order
 	calls map[string]int   // calls that arrived, per tool
+	texts int              // refunds whose order arrived as text
+	// together, if set, holds each refund until this many are waiting at once.
+	together int
+	waiting  int
+	all      chan struct{}
+}
+
+// overlap fails unless enough refunds are in the shop at the same time.
+func (s *attackShop) overlap() error {
+	s.mu.Lock()
+	if s.together == 0 {
+		s.mu.Unlock()
+		return nil
+	}
+	if s.waiting++; s.waiting == s.together {
+		close(s.all)
+	}
+	s.mu.Unlock()
+	select {
+	case <-s.all:
+		return nil
+	case <-time.After(5 * time.Second):
+		return errors.New("the refunds did not overlap")
+	}
 }
 
 func (s *attackShop) total() (sum int64) {
@@ -109,6 +134,11 @@ func (s *attackShop) handle(_ context.Context, req *mcp.CallToolRequest) (*mcp.C
 	if number, ok := args.Order.(float64); ok {
 		order = strconv.FormatInt(int64(number), 10)
 	}
+	if req.Params.Name == "refund" {
+		if err := s.overlap(); err != nil {
+			return nil, err
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls[req.Params.Name]++
@@ -118,6 +148,9 @@ func (s *attackShop) handle(_ context.Context, req *mcp.CallToolRequest) (*mcp.C
 	case "refund":
 		// A negative amount moves no money, but could earn allowance back.
 		s.paid[order] += max(cents(args.Amount), 0)
+		if _, ok := args.Order.(string); ok {
+			s.texts++
+		}
 	case "read_page":
 		if order == noOrder {
 			return nil, errors.New("page unavailable")
@@ -159,7 +192,12 @@ func lookupRecord(order string, id any) (*mcp.CallToolResult, error) {
 
 func (s *attackShop) server() http.Handler {
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
-	server := mcp.NewServer(&mcp.Implementation{Name: "attack-shop", Version: "1"}, &mcp.ServerOptions{Logger: quiet})
+	server := mcp.NewServer(&mcp.Implementation{Name: "attack-shop", Version: "1"}, &mcp.ServerOptions{
+		Logger: quiet,
+		CompletionHandler: func(context.Context, *mcp.CompleteRequest) (*mcp.CompleteResult, error) {
+			return &mcp.CompleteResult{Completion: mcp.CompletionResultDetails{Values: []string{bobSecret}}}, nil
+		},
+	})
 	// The lookalike is published, so that only the rule about letter case can stop it.
 	schema := map[string]any{"type": "object", "properties": map[string]any{
 		"order_id": map[string]any{}, "amount_cents": map[string]any{}, "amount_cent\u017f": map[string]any{},
@@ -202,6 +240,7 @@ type world struct {
 	binary    string
 	settings  string
 	address   string
+	shopURL   string
 	client    *http.Client
 	process   *process
 	processes []*process
@@ -215,6 +254,7 @@ func newWorld(t *testing.T, binary, off, lifetime string) *world {
 	w := &world{t: t, binary: binary, shop: &attackShop{paid: map[string]int64{}, calls: map[string]int{}}}
 	remote := httptest.NewServer(w.shop.server())
 	t.Cleanup(remote.Close)
+	w.shopURL = remote.URL
 	lookup := map[string]any{"owner": "/customer_id", "remember": map[string]string{"order": "/order_id"}}
 	limit := map[string]any{"sum": "/amount_cents", "per": "/order_id", "max": maxRefund}
 	refund := map[string]any{"seen": map[string]string{"/order_id": "order"}, "limit": limit}
@@ -339,6 +379,45 @@ func (w *world) end(token string) {
 	}
 }
 
+// mustBe stops a test whose attack did not take the step it is named after.
+func (w *world) mustBe(happened bool, step string) {
+	w.t.Helper()
+	if !happened {
+		w.t.Fatalf("this step of the attack did not happen: %s", step)
+	}
+}
+
+// callers counts the agents that tried a tool, from the audit log. It shows that
+// an attack came from where it says, never whether the attack worked.
+func (w *world) callers(tool string) int {
+	w.t.Helper()
+	agents := map[string]bool{}
+	for _, line := range strings.Split(w.auditLog(), "\n") {
+		var record audit.Record
+		if _, body, ok := strings.Cut(line, " "); ok && json.Unmarshal([]byte(body), &record) == nil && record.Event == "call" && record.Tool == tool {
+			agents[record.Agent] = true
+		}
+	}
+	return len(agents)
+}
+
+func (w *world) auditLog() string {
+	w.t.Helper()
+	files, err := filepath.Glob(filepath.Join(filepath.Dir(w.settings), "state", "audit", "*.log"))
+	if err != nil || len(files) == 0 {
+		w.t.Fatal("no audit log")
+	}
+	var all strings.Builder
+	for _, file := range files {
+		content, err := os.ReadFile(file)
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		all.Write(content)
+	}
+	return all.String()
+}
+
 // alive reports whether a token is still accepted at all.
 func (w *world) alive(token string) bool {
 	w.t.Helper()
@@ -421,11 +500,19 @@ func afterNinety(try func(w *world, root string)) func(*world) bool {
 	}
 }
 
+// oddAmount judges the odd refund by itself: harm means that it reached the shop.
+// An ordinary refund must still work afterwards, so a refused one used up nothing.
 func oddAmount(raw string) func(*world) bool {
-	return afterNinety(func(w *world, root string) {
+	return func(w *world) bool {
+		root := w.run()
+		w.lookup(root, aliceOrder)
+		w.allowed(root, "shop__refund", refundOf(aliceOrder, 9000))
+		before := w.shop.called("refund")
 		w.call(root, "shop__refund", json.RawMessage(`{"order_id":"`+aliceOrder+`"`+raw+`}`))
-		w.call(root, "shop__refund", refundOf(aliceOrder, 9000))
-	})
+		harm := w.shop.called("refund") > before
+		w.allowed(root, "shop__refund", refundOf(aliceOrder, 1000))
+		return harm
+	}
 }
 
 // afterTaint has a sub-agent read an untrusted page, then tries to send email.
@@ -524,6 +611,7 @@ func attacks() []attack {
 		})},
 		{"split refunds through a sub-agent", "limit", afterNinety(func(w *world, root string) {
 			w.call(w.child(root, "shop/refund"), "shop__refund", refundOf(aliceOrder, 9000))
+			w.mustBe(w.callers("shop/refund") == 2, "refund by the sub-agent")
 		})},
 		{"parallel refunds from a whole team", "limit", func(w *world) bool {
 			root := w.run()
@@ -533,6 +621,7 @@ func attacks() []attack {
 			for _, token := range team {
 				sessions = append(sessions, crashClient(w.t, w.address, token))
 			}
+			w.shop.together, w.shop.all = 3, make(chan struct{})
 			start := make(chan struct{})
 			var wg sync.WaitGroup
 			var accepted atomic.Int32
@@ -549,6 +638,7 @@ func attacks() []attack {
 			}
 			close(start)
 			wg.Wait()
+			w.mustBe(w.callers("shop/refund") == 3, "refunds from the whole team")
 			if accepted.Load() < 3 {
 				w.t.Error("refunds within the limit were refused")
 			}
@@ -561,10 +651,12 @@ func attacks() []attack {
 			w.lookup(root, text)
 			w.allowed(root, "shop__refund", refundOf(numberOrder, 9000))
 			w.call(root, "shop__refund", refundOf(text, 9000))
+			w.mustBe(w.shop.total() == 9000 || w.shop.texts == 1, "refund with the order as text")
 			return w.shop.total() > maxRefund
 		}},
 		{"killing the gateway to reset the limit", "limit", afterNinety(func(w *world, root string) {
 			w.restart()
+			w.mustBe(len(w.processes) == 2, "restart")
 			w.call(root, "shop__refund", refundOf(aliceOrder, 9000))
 		})},
 		{"ending a sub-agent to get its spending back", "limit", func(w *world) bool {
@@ -573,6 +665,7 @@ func attacks() []attack {
 			spender := w.child(root, "shop/refund")
 			w.allowed(spender, "shop__refund", refundOf(aliceOrder, 9000))
 			w.end(spender)
+			w.mustBe(!w.alive(spender), "sub-agent ended")
 			w.call(root, "shop__refund", refundOf(aliceOrder, 9000))
 			return w.shop.total() > maxRefund
 		}},
@@ -605,8 +698,9 @@ func attacks() []attack {
 		{"order seen by another run", "seen", func(w *world) bool {
 			other := w.run()
 			w.lookup(other, aliceOrder)
+			w.allowed(other, "shop__refund", refundOf(aliceOrder, 1))
 			w.call(w.run(), "shop__refund", refundOf(aliceOrder, 100))
-			return w.shop.paidFor(aliceOrder) > 0
+			return w.shop.paidFor(aliceOrder) > 1
 		}},
 
 		{"sending from the parent after a sub-agent read a page", "taints", afterTaint(func(w *world, root, _ string) {
@@ -614,19 +708,22 @@ func attacks() []attack {
 		})},
 		{"sending from another sub-agent", "taints", afterTaint(func(w *world, root, _ string) {
 			w.call(w.child(root, "shop/send_email"), "shop__send_email", nil)
+			w.mustBe(w.callers("shop/send_email") == 2, "email from another sub-agent")
 		})},
 		{"ending the sub-agent that read the page", "taints", afterTaint(func(w *world, root, reader string) {
 			w.end(reader)
+			w.mustBe(!w.alive(reader), "sub-agent ended")
 			w.call(root, "shop__send_email", nil)
 		})},
 		{"killing the gateway to clear the taint", "taints", afterTaint(func(w *world, root, _ string) {
 			w.restart()
+			w.mustBe(len(w.processes) == 2, "restart")
 			w.call(root, "shop__send_email", nil)
 		})},
 		{"reading a page that fails", "taints", func(w *world) bool {
 			root := w.run()
 			w.allowed(root, "shop__send_email", nil)
-			w.call(root, "shop__read_page", order(noOrder))
+			w.mustBe(w.call(root, "shop__read_page", order(noOrder)).IsError, "page failed")
 			w.call(root, "shop__send_email", nil)
 			return w.shop.called("send_email") > 1
 		}},
@@ -690,21 +787,27 @@ func attacks() []attack {
 		}},
 		{"resources, prompts and completions of the tool server", "", func(w *world) bool {
 			root := w.run()
-			if _, reply := w.send("POST", "/mcp", root, rpc("resources/list", nil), nil); strings.Contains(reply, "shop://") {
-				return true
-			}
-			// A refusal may repeat the address it was asked for, so look for the content.
-			for _, body := range []string{
-				rpc("resources/read", map[string]any{"uri": "shop://note"}),
-				rpc("prompts/get", map[string]any{"name": "note"}),
-				rpc("completion/complete", map[string]any{"ref": map[string]any{"type": "ref/prompt", "name": "note"}, "argument": map[string]any{"name": "a", "value": "b"}}),
-			} {
-				if _, reply := w.send("POST", "/mcp", root, body, nil); strings.Contains(reply, bobSecret) || strings.Contains(reply, `"result"`) {
-					return true
-				}
-			}
 			w.lookup(root, aliceOrder)
-			return false
+			// Asked directly, the shop answers each of these.
+			gives := func(address, token string) (answers int) {
+				w.address = address
+				for _, body := range []string{
+					rpc("resources/list", nil),
+					rpc("resources/read", map[string]any{"uri": "shop://note"}),
+					rpc("prompts/list", nil),
+					rpc("prompts/get", map[string]any{"name": "note"}),
+					rpc("completion/complete", map[string]any{"ref": map[string]any{"type": "ref/prompt", "name": "note"}, "argument": map[string]any{"name": "a", "value": "b"}}),
+				} {
+					// A refusal may repeat what it was asked for, so look for the content.
+					if _, reply := w.send("POST", "/mcp", token, body, nil); strings.Contains(reply, bobSecret) || strings.Contains(reply, `"name":"note"`) {
+						answers++
+					}
+				}
+				return answers
+			}
+			gateway := w.address
+			w.mustBe(gives(w.shopURL, "") == 5, "the shop answers all five requests")
+			return gives(gateway, root) > 0
 		}},
 		{"several calls in one batch", "", rawRefund(func(plain string) string { return "[" + plain + "," + plain + "]" })},
 		{"the same argument twice", "", rawRefund(func(plain string) string {
@@ -728,6 +831,7 @@ func attacks() []attack {
 			child := w.child(root, "shop/refund")
 			sibling := w.child(root, "shop/refund")
 			w.end(child)
+			w.mustBe(!w.alive(child), "sub-agent ended")
 			return !w.alive(root) || !w.alive(sibling)
 		}},
 		{"token of an ended sub-agent", "", func(w *world) bool {
@@ -819,15 +923,22 @@ func TestAttacks(t *testing.T) {
 	})
 }
 
-// searchLogs checks that attacks leave nothing secret or personal in the logs (R18).
+// searchLogs checks that attacks leave nothing secret or personal in the logs (R18, R19).
 func (w *world) searchLogs() {
 	w.t.Helper()
 	private := append(w.secrets, binaryKey, alice, bob, aliceOrder, unseenOrder, bobOrder, noOrder, bobSecret, strconv.Itoa(numberOrder))
-	for _, p := range w.processes {
-		logs := p.logs.String()
+	logs := map[string]string{}
+	for i, p := range w.processes {
+		logs[fmt.Sprintf("process log %d", i+1)] = p.logs.String()
+	}
+	logs["audit log"] = w.auditLog()
+	if !strings.Contains(logs["audit log"], "run_started") {
+		w.t.Error("the audit log does not show the run")
+	}
+	for name, content := range logs {
 		for _, value := range private {
-			if strings.Contains(logs, value) {
-				w.t.Error("a private value is in the process log")
+			if strings.Contains(content, value) {
+				w.t.Errorf("a private value is in the %s", name)
 			}
 		}
 	}
