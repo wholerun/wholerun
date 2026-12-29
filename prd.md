@@ -93,7 +93,7 @@ wholerun is released only if all of these are true. The comparison uses the same
 
 | Check | Target |
 |---|---|
-| All five rules on the shared cases | Pass, with ordinary work still allowed |
+| All five rules on the shared cases ** | Pass the six original cases that fit the `seen` rule and the three added ones, with ordinary work still allowed. The three original cases that wholerun fails are published with the reason |
 | Settings for all five * | 25 lines or fewer, counted as the file is written. The fully expanded count is published too, for both tools |
 | Extra services | None |
 | Refused refunds | After $90 and a refused $90, a $10 refund works |
@@ -102,6 +102,8 @@ wholerun is released only if all of these are true. The comparison uses the same
 | State removed | Old tokens refused |
 | Scripted attacks (section 6) * | All fail with the rule on, and succeed with it off. Where a protection has no off switch, a similar allowed action works and the attack fails |
 | New user, from the README only * | One person who has not seen wholerun gets it working in 10 minutes, before release |
+
+** Changed by the owner on 2026-12-28, **after** wholerun failed three of the nine original cases: `own_two_orders`, `split2`, and `split3`. They refund an order that the run never looked up, and wholerun refuses that because a `per` limit needs a `seen` rule (R8a). The original cases stay unchanged and their results stay published. Three new cases do the same after a lookup, and run on every tool that ran the originals. The results page says all of this.
 
 The comparison page also shows **where agentgateway wins**: scale, speed, authentication, transports, maturity, and support. If wholerun misses a target, the page says so or the release waits. Targets are not changed to fit the result without the owner's approval.
 
@@ -134,7 +136,7 @@ The comparison page also shows **where agentgateway wins**: scale, speed, authen
 Each one is reviewed and rerun by a second session before the next starts.
 
 - [x] **M1 Runs and state.** One settings file, start key, run and sub-agent tokens, deny by default, state file, restart. A setting whose rule is not built yet stops startup. **Done when** R1-R4b and R14-R18a pass, with the crash and order tests running on the state code.
-- [ ] **M2 The five rules.** **Done when** R5-R13a pass through the gateway, the shared cases pass, and the crash test passes through the gateway.
+- [ ] **M2 The five rules.** **Done when** R5-R13a pass through the gateway, the shared cases meet the target in section 5, and the crash test passes through the gateway.
 - [ ] **M3 Attack it.** The full suite in section 6, and the audit log. **Done when** every attack is shown both ways, or paired with an allowed action, and R19 passes.
 - [ ] **M4 Compare and explain.** wholerun joins the shared comparison. README (which now says we decided not to build a gateway), quickstart, threat model, limits, and a one-page site for wholerun.dev, all local. **Done when** section 5 passes from a fresh clone, except the new-user check.
 - [ ] **M5 Release.** The new-user check passes first, with a person the owner chooses. The owner decides when, including anything the release should wait for. The owner approves the repo name, making it public, DNS, and the first tag.
