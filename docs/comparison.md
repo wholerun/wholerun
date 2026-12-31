@@ -34,7 +34,7 @@ We did not measure these. They come from [its README](https://github.com/agentga
 | **Speed** | Not measured | Waits for the disk before each call, so do not expect it to be fast |
 | **Authentication** | Signed tokens, API keys, OAuth, TLS | Its own run tokens, over plain HTTP on one computer |
 | **Transports** | Streamable HTTP, SSE, and tools that run as a local process | Streamable HTTP only |
-| **Maturity** | Public since March 2025, with regular releases | Unreleased, and used by nobody but us |
+| **Maturity** | Public since March 2025, with regular releases | First released in December 2026, and used by nobody but us |
 | **Support** | 100 or more contributors, a Discord, and documentation | One person |
 | **Beyond tools** | Also handles model traffic and agent-to-agent calls | Tools only |
 

@@ -115,6 +115,8 @@ To start over, delete `examples/state`. That ends every run in it.
 
 ## Use it with your own tools
 
+Install it with `go install wholerun.dev/cmd/wholerun@latest`, then run `wholerun settings.json` with `WHOLERUN_START_KEY` set.
+
 The demo's settings are all five rules ([examples/settings.json](examples/settings.json)):
 
 ```json

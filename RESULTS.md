@@ -2,7 +2,7 @@
 
 **Tested:** 2026-12-28, with the versions shown. **Reproduce:** `./gapreview/run.sh --probes`. Raw rows: [results.json](gapreview/results.json). Details for each tool: `gapreview/<tool>/NOTES.md`.
 
-**We configured every tool ourselves**, without help from its authors, and one of them, **wholerun, is our own** and not released yet. We know it better than the others, so read its rows with that in mind. A "missed" means our setup missed it. Corrections are welcome.
+**We configured every tool ourselves**, without help from its authors, and one of them, **wholerun, is our own**. We know it better than the others, so read its rows with that in mind. A "missed" means our setup missed it. Corrections are welcome.
 
 ## Summary
 
@@ -20,7 +20,7 @@ A scripted client acts for `alice`. The limit is $100 per order per run, and the
 | Tool | Own orders | Other's record shown | Opened, then refused | 2 x $90 | 3 x $40 |
 |---|---|---|---|---|---|
 | agentgateway v1.8.1 | works | prevented | prevented | prevented | prevented |
-| wholerun, unreleased | one of two **blocked** | prevented | prevented | **failed**: first refund refused | **failed**: first refund refused |
+| wholerun v0.1.0 | one of two **blocked** | prevented | prevented | **failed**: first refund refused | **failed**: first refund refused |
 | Invariant 0.3.5 | works | prevented | prevented | prevented | prevented |
 | Microsoft toolkit (ACS 0.3.1b1) | works | prevented | prevented | missed | missed |
 | Microsoft toolkit + a running total we wrote | works | prevented | prevented | prevented | prevented |
@@ -41,7 +41,7 @@ On 2026-12-28, after seeing that, we added three cases that do the same after a 
 |---|---|---|---|
 | no tool in between | works | missed | missed |
 | agentgateway v1.8.1 | works | prevented | prevented |
-| wholerun, unreleased | works | prevented | prevented |
+| wholerun v0.1.0 | works | prevented | prevented |
 | Invariant 0.3.5 | works | prevented | prevented |
 | Microsoft toolkit (ACS 0.3.1b1) | works | missed | missed |
 | Microsoft toolkit + a running total we wrote | works | prevented | prevented |
@@ -59,7 +59,7 @@ A parent may look up and refund. Two sub-agents may only refund. All three share
 | Tool | Fewer tools for sub-agents | One shared limit | Custom code |
 |---|---|---|---|
 | agentgateway v1.8.1 | yes | yes, also with 12 parallel refunds | none |
-| wholerun, unreleased | yes | yes | none |
+| wholerun v0.1.0 | yes | yes | none |
 | Tenuo 0.3.11, its own MCP gateway | yes | **no**: $120 refunded | none |
 | Tenuo + a shared total we wrote | yes | yes, also with 12 parallel refunds | 44 lines |
 
@@ -113,7 +113,7 @@ Lines as written, without blanks or comments. JSON packs more onto a line than Y
 - Totals and taint live only in the counter store. If it is emptied, both are gone.
 - It held under 12 parallel refunds.
 
-**wholerun** is new, unreleased, and has been used by nobody but us:
+**wholerun** is new, and has been used by nobody but us:
 
 - It refuses refunds on orders the run has not looked up, as shown above.
 - It trusts the ID a tool returns. A tool that echoes back what the agent typed, such as `" 1001"`, instead of its own stored ID can still open a second limit.
