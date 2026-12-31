@@ -89,7 +89,7 @@ func (g *Gateway) auditRefusal(full string, info state.Info, outcome bool) (*mcp
 	tool := g.settings.Tools[full]
 	g.diagnostic(tool, info.ID, "storage")
 	if outcome && tool.Rule.Owner != nil {
-		return toolError(ownerRefusal)
+		return toolError(ownerRefusalText(tool.Rule))
 	}
 	return toolError(stateRefusal(errors.New("audit unavailable")))
 }

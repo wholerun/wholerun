@@ -88,6 +88,12 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request) {
 		if !readInto(w, r, &req) {
 			return
 		}
+		for _, server := range g.settings.Servers {
+			if server.SendPrincipal && !validPrincipal(req.Principal) {
+				fail(w, http.StatusBadRequest)
+				return
+			}
+		}
 		if !g.known(req.Tools) {
 			fail(w, http.StatusBadRequest)
 			return

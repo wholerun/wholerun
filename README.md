@@ -139,6 +139,7 @@ The demo's settings are all five rules ([examples/settings.json](examples/settin
 | Rule | Meaning |
 |---|---|
 | `owner` | Where the result says whose record it is. It must match the run's principal. For a list, use `/orders/*/customer_id` |
+| `owner_refusal` | The text to use instead of "No record available." Needs `owner`. Up to 500 bytes. Choose words true for a missing record and a broken tool too, such as "No order with that number is available on this account." |
 | `remember` | Which value in the result counts as seen, and what to call it |
 | `seen` | This argument must be a remembered value of that name |
 | `limit` | The run's total of `sum` may not pass `max`. `per` gives each value its own total, and needs a `seen` rule. Without it, one total covers the run |
@@ -147,6 +148,8 @@ The demo's settings are all five rules ([examples/settings.json](examples/settin
 | `{}` | Allowed, with no rule |
 
 - **Your tool server** must speak MCP over streamable HTTP. Give it a token that only wholerun holds: add `"token_env": "SHOP_TOKEN"` beside its `url`, and wholerun reads the token from that environment variable.
+- **To tell the tool server who the run is for**, add `"send_principal": true` beside `"token_env": "SHOP_TOKEN"`. Every request for a call carries one `Wholerun-Principal` header, including sub-agent calls; startup requests carry none. Principals must be visible ASCII without spaces when this is on. The tool server must check the token first, refuse a call without the header, and enforce its own access rules with the value. The header is not signed: anyone holding the token can send any principal.
+- `owner_refusal` and `send_principal` are on main and not yet in a release.
 - **Runs last 24 hours** unless you set `run_lifetime`, for example `"2h"`.
 - **The agent** connects to `http://127.0.0.1:8931/mcp` with the run token as a bearer token. In Claude Code, that is a server in the `--mcp-config` file: `{"mcpServers": {"wholerun": {"type": "http", "url": "http://127.0.0.1:8931/mcp", "headers": {"Authorization": "Bearer <run token>"}}}}`. Tool names use two underscores: `shop/refund_order` becomes `shop__refund_order`.
 

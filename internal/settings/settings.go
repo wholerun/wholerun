@@ -23,9 +23,10 @@ const MaxBytes = 1 << 20
 
 // Server holds one endpoint and credentials read from the environment (R18a).
 type Server struct {
-	URL      string `json:"url"`
-	TokenEnv string `json:"token_env,omitempty"`
-	Token    string `json:"-"`
+	URL           string `json:"url"`
+	TokenEnv      string `json:"token_env,omitempty"`
+	Token         string `json:"-"`
+	SendPrincipal bool   `json:"send_principal,omitempty"`
 }
 
 // Tool maps a configured name to its exposed name.
@@ -168,6 +169,11 @@ func (s *Settings) servers(servers map[string]map[string]json.RawMessage) error 
 		for field, value := range fields {
 			var target *string
 			switch field {
+			case "send_principal":
+				if strictjson.Into(value, &server.SendPrincipal) != nil || !server.SendPrincipal {
+					return fmt.Errorf("servers.%s.send_principal: only true is accepted; leave it out for false", name)
+				}
+				continue
 			case "url":
 				target = &server.URL
 			case "token_env":
@@ -179,6 +185,9 @@ func (s *Settings) servers(servers map[string]map[string]json.RawMessage) error 
 			if strictjson.Into(value, target) != nil {
 				return fmt.Errorf("servers.%s.%s: requires a string", name, field)
 			}
+		}
+		if server.SendPrincipal && !tokenSet {
+			return fmt.Errorf("servers.%s.send_principal: requires token_env", name)
 		}
 		u, err := url.Parse(server.URL)
 		if err != nil {

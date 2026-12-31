@@ -47,7 +47,7 @@ func newUpstream(server settings.Server) *upstream {
 	}
 }
 
-func (u *upstream) connect(ctx context.Context, wire *wireResult) (*mcp.ClientSession, error) {
+func (u *upstream) connect(ctx context.Context, wire *wireResult, principal string) (*mcp.ClientSession, error) {
 	client := mcp.NewClient(&mcp.Implementation{Name: "wholerun", Version: "1"}, &mcp.ClientOptions{Logger: quiet})
 	// R13a: stop SDK header-mismatch recovery before it can send a second call.
 	var sent atomic.Bool
@@ -60,7 +60,7 @@ func (u *upstream) connect(ctx context.Context, wire *wireResult) (*mcp.ClientSe
 		}
 	})
 	httpClient := *u.client
-	httpClient.Transport = remoteTransport{base: u.transport, token: u.config.Token, wire: wire}
+	httpClient.Transport = remoteTransport{base: u.transport, token: u.config.Token, wire: wire, principal: principal}
 	return client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:             u.config.URL,
 		HTTPClient:           &httpClient,
@@ -72,6 +72,14 @@ func (u *upstream) connect(ctx context.Context, wire *wireResult) (*mcp.ClientSe
 
 func toolError(text string) (*mcp.CallToolResult, error) {
 	return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: text}}}, nil
+}
+
+// R11, R11a: one text for every case, so it never tells them apart.
+func ownerRefusalText(rule settings.Rule) string {
+	if rule.OwnerRefusal != "" {
+		return rule.OwnerRefusal
+	}
+	return ownerRefusal
 }
 
 func stateRefusal(err error) string {
@@ -128,6 +136,13 @@ func (g *Gateway) prepareArguments(full string, configured settings.Tool, args j
 
 func (g *Gateway) call(ctx context.Context, token, full string, info state.Info, args json.RawMessage) (*mcp.CallToolResult, error) {
 	configured := g.settings.Tools[full]
+	principal := ""
+	if g.servers[configured.Server].config.SendPrincipal {
+		if !validPrincipal(info.Principal) {
+			return g.decisionRefusal(full, info, "connect", errors.New(callFailure), false)
+		}
+		principal = info.Principal
+	}
 	encoded, admission, err := g.prepareArguments(full, configured, args)
 	if err != nil {
 		return g.decisionRefusal(full, info, "arguments", err, false)
@@ -136,7 +151,7 @@ func (g *Gateway) call(ctx context.Context, token, full string, info state.Info,
 	defer cancel()
 	connectCtx, connectCancel := context.WithTimeout(ctx, 10*time.Second)
 	var wire wireResult
-	session, err := g.servers[configured.Server].connect(connectCtx, &wire)
+	session, err := g.servers[configured.Server].connect(connectCtx, &wire, principal)
 	connectCancel()
 	if err != nil {
 		return g.decisionRefusal(full, info, "connect", err, false)
@@ -258,7 +273,7 @@ func (g *Gateway) callRefusal(tool settings.Tool, runID, category string, err er
 		text = stateRefusal(err)
 	default:
 		if tool.Rule.Owner != nil {
-			text = ownerRefusal
+			text = ownerRefusalText(tool.Rule)
 		} else if category == "remember" {
 			text = stateRefusal(err)
 		}
@@ -272,14 +287,18 @@ func (g *Gateway) diagnostic(tool settings.Tool, runID, category string) {
 
 // remoteTransport bounds each response and adds credentials only to the configured origin.
 type remoteTransport struct {
-	base  http.RoundTripper
-	token string
-	wire  *wireResult
+	base      http.RoundTripper
+	token     string
+	principal string
+	wire      *wireResult
 }
 
 func (t remoteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
 	id := callID(r)
+	if t.principal != "" {
+		r.Header.Set("Wholerun-Principal", t.principal)
+	}
 	if t.token != "" {
 		r.Header.Set("Authorization", "Bearer "+t.token)
 	}
@@ -328,4 +347,17 @@ func (b *boundedBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	b.remaining -= int64(n)
 	return n, err
+}
+
+// R13c: HTTP can trim or reject any other character.
+func validPrincipal(principal string) bool {
+	if principal == "" {
+		return false
+	}
+	for i := 0; i < len(principal); i++ {
+		if principal[i] < 0x21 || principal[i] > 0x7e {
+			return false
+		}
+	}
+	return true
 }

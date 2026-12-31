@@ -39,6 +39,13 @@ The [attacks we tried](attacks.md) are listed with the gaps we know of. That lis
 - It protects reads. It does not undo a write.
 - A result that cannot be read completely as JSON is withheld, and so is one with an image or an attached resource. With a list, one wrong item withholds all of it. Some servers send each list item as a separate block of text, which a path such as `/orders/*/customer_id` does not match, so the list is withheld.
 - The agent gets the same reply for someone else's record, a missing one, and a tool error. The log on your side says which. We did not measure whether they take the same time.
+- If you set `owner_refusal`, choose words true for a missing record and a broken tool too, for example "No order with that number is available on this account." The text needs `owner`, 1 to 500 bytes of valid UTF-8, no control characters, and something besides whitespace. It replaces the default "No record available."
+
+### Sending the principal
+
+`send_principal: true` on a server requires `token_env`. It sends the run's principal in one `Wholerun-Principal` header on every request for a call, including sub-agent calls. Startup requests carry none. It is off by default because principals can be personal data. The tool server must check the token first, refuse a call without the header, and enforce its own access rules with the value. The header is not signed, so anyone holding the token can send any principal.
+
+With this setting on any server, new runs need principals made of visible ASCII without spaces. A restored run with another kind of principal cannot call that server; its other servers still work. The principal and refusal text are absent from logs and audit records. Both settings are on main and not yet in a release.
 
 ### Limits on totals
 - **A limit with `per` needs a `seen` rule.** Otherwise the same order, spelled another way, could get a new total. So wholerun refuses refunds on orders that the run was never shown, including legitimate ones.

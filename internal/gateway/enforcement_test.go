@@ -1137,3 +1137,51 @@ func TestFoldedArgumentKeysHTTP(t *testing.T) {
 		}
 	}
 }
+
+func TestConfiguredOwnerRefusalHTTP(t *testing.T) {
+	const text = "  No order with that number is available on this account. é  "
+	p := map[string]settings.Rule{"lookup": {Owner: settings.Path{"customer_id"}, OwnerRefusal: text}, "refund": {Owner: settings.Path{"customer_id"}}}
+	var mode atomic.Int32
+	f := newPolicyFixture(t, time.Hour, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		switch mode.Load() {
+		case 0:
+			return &mcp.CallToolResult{StructuredContent: map[string]any{"customer_id": "foreign"}}, nil
+		case 1:
+			return &mcp.CallToolResult{StructuredContent: map[string]any{}}, nil
+		case 2:
+			return &mcp.CallToolResult{IsError: true}, nil
+		default:
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "unreadable"}}}, nil
+		}
+	}, p)
+	root := f.start(t, "shop/lookup", "shop/refund")
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shop__lookup"}}`
+	want := f.request(t, "POST", "/mcp", root.Token, body, 200)
+	if !bytes.Contains(want, []byte(text)) {
+		t.Fatal("configured text missing")
+	}
+	for i := int32(1); i <= 3; i++ {
+		mode.Store(i)
+		if got := f.request(t, "POST", "/mcp", root.Token, body, 200); !bytes.Equal(got, want) {
+			t.Fatal("refusals differ")
+		}
+	}
+	got := f.request(t, "POST", "/mcp", root.Token, strings.Replace(body, "shop__lookup", "shop__refund", 1), 200)
+	if !bytes.Contains(got, []byte(ownerRefusal)) || bytes.Contains(got, []byte(text)) {
+		t.Fatal("default changed")
+	}
+	for _, fault := range []int32{1, 2, 5, 6, 7, 8, 9} {
+		f.fault.Store(fault)
+		if got := f.request(t, "POST", "/mcp", root.Token, body, 200); !bytes.Equal(got, want) {
+			t.Fatalf("wire fault %d differs", fault)
+		}
+	}
+	f.remote.Close()
+	if got := f.request(t, "POST", "/mcp", root.Token, body, 200); !bytes.Equal(got, want) {
+		t.Fatal("connection refusal differs")
+	}
+	if strings.Contains(f.logs.String(), text) {
+		t.Fatal("refusal logged")
+	}
+	assertAuditPrivate(t, f.stateDir, []string{text})
+}

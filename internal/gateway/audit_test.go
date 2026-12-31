@@ -532,3 +532,27 @@ func TestAuditRefusedChildrenShareCallCap(t *testing.T) {
 		})
 	}
 }
+
+func TestConfiguredOwnerAuditRefusalHTTP(t *testing.T) {
+	const text = "No order is available on this account."
+	for _, outcome := range []string{"released", "withheld"} {
+		t.Run(outcome, func(t *testing.T) {
+			f := newPolicyFixture(t, time.Hour, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				if outcome == "withheld" {
+					return &mcp.CallToolResult{IsError: true}, nil
+				}
+				return orderResult(1001), nil
+			}, map[string]settings.Rule{"lookup": {Owner: settings.Path{"customer_id"}, OwnerRefusal: text}})
+			root := f.start(t, "shop/lookup")
+			f.gateway.audit = &auditProbe{writer: f.gateway.audit, event: "outcome", decision: outcome, phase: "write"}
+			result := callTool(t, f.client(t, root.Token), "lookup", nil, true)
+			if len(result.Content) != 1 || result.Content[0].(*mcp.TextContent).Text != text || result.StructuredContent != nil {
+				t.Fatal("audit refusal differs")
+			}
+			if strings.Contains(f.logs.String(), text) {
+				t.Fatal("text logged")
+			}
+			assertAuditPrivate(t, f.stateDir, []string{text})
+		})
+	}
+}

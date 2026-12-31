@@ -139,3 +139,22 @@ func TestRuleTypes(t *testing.T) {
 		}
 	}
 }
+
+func TestOwnerRefusal(t *testing.T) {
+	for _, value := range []string{`"Available."`, `"é"`, fmt.Sprintf("%q", strings.Repeat("é", 250)), `""`, `" "`, `"\u0085"`, `"\u2003"`, `"\n"`, `false`, `null`, `1`, `{}`, fmt.Sprintf("%q", strings.Repeat("x", 501)), `"\ud800"`, "\"\xff\""} {
+		good := value == `"Available."` || value == `"é"` || value == fmt.Sprintf("%q", strings.Repeat("é", 250))
+		cfg, err := loadText(t, withRules(`{"owner":"/owner","owner_refusal":`+value+`}`))
+		if (err == nil) != good {
+			t.Fatalf("value %q: %v", value, err)
+		}
+		if good && cfg.Tools["shop/refund"].Rule.OwnerRefusal == "" {
+			t.Fatal("text not parsed")
+		}
+	}
+	for _, rule := range []string{`{"owner_refusal":"private-refusal"}`, `{"owner":"/owner","owner_refusal":"a","owner_refusal":"b"}`} {
+		_, err := loadText(t, withRules(rule))
+		if err == nil || strings.Contains(err.Error(), "private-refusal") {
+			t.Fatal("invalid refusal accepted or disclosed")
+		}
+	}
+}

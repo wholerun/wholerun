@@ -77,7 +77,7 @@ func New(ctx context.Context, cfg *settings.Settings, store *state.Store, auditL
 		u := newUpstream(server)
 		g.servers[name] = u
 		catalogCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		session, err := u.connect(catalogCtx, nil)
+		session, err := u.connect(catalogCtx, nil, "")
 		if err != nil {
 			cancel()
 			return nil, fmt.Errorf("servers.%s: connection failed", name)

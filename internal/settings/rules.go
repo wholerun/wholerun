@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"wholerun.dev/internal/strictjson"
 )
@@ -61,6 +63,7 @@ type Seen struct {
 
 type Rule struct {
 	Owner         Path
+	OwnerRefusal  string
 	Remember      map[string]Path
 	Seen          []Seen
 	Limit         *Limit
@@ -81,6 +84,12 @@ func parseRule(tool string, fields map[string]json.RawMessage) (Rule, error) {
 		switch name {
 		case "owner":
 			rule.Owner, err = pathValue(v, true)
+		case "owner_refusal":
+			var ok bool
+			rule.OwnerRefusal, ok = v.(string)
+			if !ok || len(rule.OwnerRefusal) < 1 || len(rule.OwnerRefusal) > 500 || !utf8.ValidString(rule.OwnerRefusal) || strings.ContainsFunc(rule.OwnerRefusal, unicode.IsControl) || strings.TrimSpace(rule.OwnerRefusal) == "" {
+				err = errors.New("requires 1 to 500 bytes of UTF-8 text without control characters, not just whitespace")
+			}
 		case "remember", "seen":
 			m, ok := v.(map[string]any)
 			if !ok || len(m) == 0 {
@@ -135,6 +144,9 @@ func parseRule(tool string, fields map[string]json.RawMessage) (Rule, error) {
 		if err != nil {
 			return rule, fmt.Errorf("tools.%s.%s: %s", tool, name, err)
 		}
+	}
+	if rule.OwnerRefusal != "" && rule.Owner == nil {
+		return rule, fmt.Errorf("tools.%s.owner_refusal: requires owner", tool)
 	}
 	if rule.Taints && rule.UntaintedOnly {
 		return rule, fmt.Errorf("tools.%s.taints: cannot combine with untainted_only", tool)

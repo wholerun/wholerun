@@ -144,3 +144,21 @@ func FuzzLoad(f *testing.F) {
 		_, _ = Load(path)
 	})
 }
+
+func TestSendPrincipal(t *testing.T) {
+	t.Setenv("TEST_PRINCIPAL_TOKEN", "token")
+	for _, value := range []string{`true`, `false`, `null`, `"true"`, `1`, `{}`, `[]`, `"\n"`, `true,"send_principal":true`} {
+		text := strings.Replace(validSettings, `"url":`, `"token_env":"TEST_PRINCIPAL_TOKEN","send_principal":`+value+`,"url":`, 1)
+		cfg, err := loadText(t, text)
+		if (err == nil) != (value == `true`) {
+			t.Fatalf("value %s: %v", value, err)
+		}
+		if err == nil && !cfg.Servers["shop"].SendPrincipal {
+			t.Fatal("setting not parsed")
+		}
+	}
+	_, err := loadText(t, strings.Replace(validSettings, `"url":`, `"send_principal":true,"url":`, 1))
+	if err == nil || !strings.Contains(err.Error(), "servers.shop.send_principal:") {
+		t.Fatal("missing token accepted")
+	}
+}

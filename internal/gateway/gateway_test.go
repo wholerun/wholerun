@@ -985,3 +985,254 @@ func TestHeaderMismatchNotRetried(t *testing.T) {
 		})
 	}
 }
+
+func TestSendPrincipalHTTP(t *testing.T) {
+	f := newFixture(t, time.Hour, nil)
+	type observed struct {
+		principal             []string
+		method, session, body string
+	}
+	var mu sync.Mutex
+	var requests []observed
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var envelope struct {
+			Method string `json:"method"`
+		}
+		_ = json.Unmarshal(b, &envelope)
+		method := envelope.Method
+		if r.Method == "DELETE" {
+			method = "close"
+		}
+		mu.Lock()
+		requests = append(requests, observed{r.Header.Values("Wholerun-Principal"), method, r.Header.Get("Mcp-Session-Id"), string(b)})
+		mu.Unlock()
+		req, err := http.NewRequestWithContext(r.Context(), r.Method, f.remote.URL, bytes.NewReader(b))
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		req.Header = r.Header.Clone()
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer res.Body.Close()
+		for name, values := range res.Header {
+			w.Header()[name] = values
+		}
+		w.WriteHeader(res.StatusCode)
+		_, _ = io.Copy(w, res.Body)
+	}))
+	defer proxy.Close()
+	cfg := f.gateway.settings
+	cfg.Servers = map[string]settings.Server{
+		"shop":  {URL: proxy.URL, Token: upstreamToken, SendPrincipal: true},
+		"plain": {URL: proxy.URL, Token: upstreamToken},
+	}
+	cfg.Tools["plain/refund"] = settings.Tool{Server: "plain", Name: "refund", AgentName: "plain__refund"}
+	tool := cfg.Tools["shop/refund"]
+	tool.Rule = settings.Rule{Limit: &settings.Limit{Sum: settings.Path{"amount_cents"}, Max: 10}, Taints: true}
+	cfg.Tools["shop/refund"] = tool
+	g, err := New(context.Background(), cfg, f.store, f.gateway.audit, testKey, slog.New(slog.NewTextHandler(&f.logs, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	server := httptest.NewServer(g)
+	defer server.Close()
+	f.http = server
+	mu.Lock()
+	if len(requests) == 0 {
+		t.Fatal("startup not observed")
+	}
+	for _, r := range requests {
+		if len(r.principal) != 0 {
+			t.Fatal("startup sent principal")
+		}
+	}
+	requests = nil
+	mu.Unlock()
+	start := func(p string) credentials {
+		b, _ := json.Marshal(map[string]any{"principal": p, "tools": []string{"shop/refund", "shop/lookup", "plain/refund"}})
+		var c credentials
+		if err := json.Unmarshal(f.request(t, "POST", "/runs", testKey, string(b), 201), &c); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	a, b := start(principal), start("!another-private-principal~")
+	child := f.child(t, a.Token, 201, "shop/lookup")
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shop__lookup","arguments":{"Wholerun-Principal":"agent-value","note":"private-principal-value"}}}`
+	// An agent header and argument cannot replace the run's value.
+	req, _ := http.NewRequest("POST", server.URL+"/mcp", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+child.Token)
+	req.Header.Set("Wholerun-Principal", "agent-value")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	res, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != 200 || bytes.Contains(data, []byte(`"isError":true`)) {
+		t.Fatal("child call failed")
+	}
+	var wg sync.WaitGroup
+	for _, c := range []credentials{a, b} {
+		wg.Add(1)
+		go func(c credentials) {
+			defer wg.Done()
+			callBody := body
+			if c.Token == b.Token {
+				callBody = strings.ReplaceAll(body, principal, "!another-private-principal~")
+			}
+			f.request(t, "POST", "/mcp", c.Token, callBody, 200)
+		}(c)
+	}
+	wg.Wait()
+	mu.Lock()
+	counts := map[string]map[string]int{}
+	sessions := map[string]string{}
+	for _, r := range requests {
+		if len(r.principal) != 1 || (r.principal[0] != principal && r.principal[0] != "!another-private-principal~") {
+			t.Errorf("incorrect header count or value")
+			continue
+		}
+		p := r.principal[0]
+		if r.method == "tools/call" {
+			var call struct {
+				Params struct {
+					Arguments struct {
+						Note string `json:"note"`
+					} `json:"arguments"`
+				} `json:"params"`
+			}
+			if json.Unmarshal([]byte(r.body), &call) != nil || call.Params.Arguments.Note != p {
+				t.Error("call principal mixed")
+			}
+		}
+		if counts[p] == nil {
+			counts[p] = map[string]int{}
+		}
+		counts[p][r.method]++
+		if r.session != "" {
+			if old := sessions[r.session]; old != "" && old != p {
+				t.Error("session principals mixed")
+			}
+			sessions[r.session] = p
+		}
+	}
+	for p, n := range map[string]int{principal: 2, "!another-private-principal~": 1} {
+		for _, method := range []string{"initialize", "notifications/initialized", "tools/list", "tools/call", "close"} {
+			expected := n
+			if method == "tools/list" {
+				expected *= 5
+			} // Fixture paginates its five tools.
+			if counts[p][method] != expected {
+				t.Errorf("%s count: got %d want %d", method, counts[p][method], expected)
+			}
+		}
+	}
+	requests = nil
+	mu.Unlock()
+	f.request(t, "POST", "/mcp", a.Token, strings.Replace(body, "shop__lookup", "plain__refund", 1), 200)
+	mu.Lock()
+	if len(requests) == 0 {
+		t.Fatal("plain server not reached")
+	}
+	for _, r := range requests {
+		if len(r.principal) != 0 {
+			t.Error("unconfigured server received principal")
+		}
+	}
+	requests = nil
+	mu.Unlock()
+	// Invalid starts must leave both state and audit unchanged.
+	before, _ := os.ReadDir(f.stateDir)
+	auditBefore := auditRecords(t, f.stateDir)
+	for _, p := range []string{"", "has space", "é", "line\nfeed", "\x7f", "\x1f", "\t", "\r", "\x00"} {
+		raw, _ := json.Marshal(map[string]any{"principal": p, "tools": []string{"shop/lookup"}})
+		f.request(t, "POST", "/runs", testKey, string(raw), 400)
+	}
+	after, _ := os.ReadDir(f.stateDir)
+	if len(before) != len(after) || len(auditRecords(t, f.stateDir)) != len(auditBefore) {
+		t.Fatal("invalid starts changed state or audit")
+	}
+	// Persist and reopen an old run whose principal predates the setting.
+	token, _, err := f.store.Start("old principal", []string{"shop/refund", "plain/refund"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.store, err = state.Open(f.stateDir, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.store.Close()
+	g.store = f.store
+	badBody := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shop__refund","arguments":{"amount_cents":1}}}`
+	got := f.request(t, "POST", "/mcp", token, badBody, 200)
+	if !bytes.Contains(got, []byte(callFailure)) {
+		t.Fatal("old principal accepted")
+	}
+	total, err := f.store.Total(token, `["shop/refund"]`)
+	tainted, taintErr := f.store.Tainted(token)
+	if err != nil || taintErr != nil || total != 0 || tainted {
+		t.Fatal("refused call admitted")
+	}
+	mu.Lock()
+	if len(requests) != 0 {
+		t.Error("old principal reached upstream")
+	}
+	mu.Unlock()
+	plain := f.request(t, "POST", "/mcp", token, strings.Replace(badBody, "shop__refund", "plain__refund", 1), 200)
+	if bytes.Contains(plain, []byte(`"isError":true`)) {
+		t.Fatal("old principal refused on unconfigured server")
+	}
+	allowed := f.request(t, "POST", "/mcp", a.Token, badBody, 200)
+	if bytes.Contains(allowed, []byte(`"isError":true`)) {
+		t.Fatal("valid principal refused")
+	}
+	total, err = f.store.Total(a.Token, `["shop/refund"]`)
+	tainted, taintErr = f.store.Tainted(a.Token)
+	if err != nil || taintErr != nil || total != 1 || !tainted {
+		t.Fatal("admission control did not count and taint")
+	}
+	if !strings.Contains(f.logs.String(), "category=connect") {
+		t.Fatal("missing connect refusal")
+	}
+	for _, p := range []string{principal, "!another-private-principal~", "old principal"} {
+		if strings.Contains(f.logs.String(), p) {
+			t.Fatal("principal logged")
+		}
+	}
+	assertAuditPrivate(t, f.stateDir, []string{principal, "!another-private-principal~", "old principal", "agent-value"})
+}
+
+func TestPrincipalTransportReplacesHeader(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		values := r.Header.Values("Wholerun-Principal")
+		if len(values) != 1 || values[0] != principal {
+			t.Error("transport did not replace principal headers")
+		}
+		w.WriteHeader(204)
+	}))
+	defer server.Close()
+	req, err := http.NewRequest("POST", server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Add("Wholerun-Principal", "agent-one")
+	req.Header.Add("Wholerun-Principal", "agent-two")
+	transport := remoteTransport{base: http.DefaultTransport, principal: principal}
+	res, err := transport.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+}
