@@ -58,4 +58,4 @@ jobs:
       - run: ${{ matrix.run }}
       - name: Show the logs of a failed comparison
         if: failure()
-        run: tail -n 60 gapreview/.cache/logs/run-*/*-probe.log
+        run: tail -n 200 gapreview/.cache/logs/run-*/*.log
