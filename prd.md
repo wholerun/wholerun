@@ -4,7 +4,7 @@
 **One line:** a small gateway that enforces rules across an AI agent's whole run, with one program and one settings file.
 **Language:** Go. **Licence:** Apache-2.0. **Module:** `wholerun.dev`.
 
-This repo is named `agent-run-controls` until release. Its test suite and comparison become part of wholerun.
+This repo was named `agent-run-controls` until 2026-12-30. Its test suite and comparison are part of wholerun.
 
 ## 1. Why build it
 
