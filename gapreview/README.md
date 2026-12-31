@@ -5,8 +5,11 @@ There is no model. Verdicts come from client-visible data and the shop ledger,
 not from the tools' claims. Per-tool NOTES.md records setup details and limits.
 
 Requirements: uv, Go 1.21+ (it fetches a newer toolchain when needed), Python 3.12+ (uv can supply it), and macOS arm64 for the
-pinned ToolHive and OPA binaries. On Linux, use --only wholerun or
---only agentgateway; the CI workflow does that, and runs everything on macOS.
+pinned ToolHive and OPA binaries. On Linux, use
+--only wholerun; the CI workflow does that, and runs everything on macOS.
+We ran agentgateway on Linux once, on 2026-12-31 (UTC): its 12 cases gave the
+same verdicts as on macOS, but its extra checks (--probes) stopped with an error.
+We have not found the cause, which may be in our test.
 First use needs network access and can take
 several minutes; ACS may require a Rust toolchain to build its Python package.
 Downloads, build state and uv environments stay under .cache/. No Docker,

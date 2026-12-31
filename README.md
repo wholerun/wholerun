@@ -170,7 +170,7 @@ go test -race ./...           # wholerun
 ./gapreview/run.sh --probes   # the comparison; needs uv, and downloads the other tools
 ```
 
-We run these on a Mac. The Go tests also ran once on Linux (arm64, in Docker), at commit `3aa8da2`: every test passed except one time limit, which we have since removed. The [CI workflow](.github/workflows/test.yml) has not run yet. Some of the comparison's pinned programs are for macOS on Apple silicon only: see [gapreview/README.md](gapreview/README.md).
+The [CI workflow](.github/workflows/test.yml) tests wholerun on Linux and macOS. The full comparison is for macOS on Apple silicon only: see [gapreview/README.md](gapreview/README.md).
 
 AI tools wrote most of the code in this repo, under Michael Chau's direction. This project is not affiliated with any of the tools it is compared with.
 

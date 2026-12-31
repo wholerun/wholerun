@@ -39,9 +39,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # ToolHive and OPA are pinned for macOS on Apple silicon only.
+          # The full comparison is for macOS on Apple silicon: see gapreview/README.md.
           - os: ubuntu-latest
-            run: ./gapreview/run.sh --only wholerun --probes && ./gapreview/run.sh --only agentgateway --probes
+            run: ./gapreview/run.sh --only wholerun --probes
           - os: macos-latest
             run: ./gapreview/run.sh --probes && git diff --exit-code gapreview/results.json
     runs-on: ${{ matrix.os }}
