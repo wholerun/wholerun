@@ -105,7 +105,7 @@ wholerun is released only if all of these are true. The comparison uses the same
 | Killed at any point and restarted | No limit, taint, or seen value is lost |
 | State removed | Old tokens refused |
 | Scripted attacks (section 6) * | All fail with the rule on, and succeed with it off. Where a protection has no off switch, a similar allowed action works and the attack fails |
-| New user, from the README only * | One person who has not seen wholerun gets it working in 10 minutes, before release |
+| New user, from the README only * | One person who has not seen wholerun gets it working in 10 minutes. **Not done:** the owner chose on 2026-12-30 to release without it |
 
 ** Changed by the owner on 2026-12-28, **after** wholerun failed three of the nine original cases: `own_two_orders`, `split2`, and `split3`. They refund an order that the run never looked up, and wholerun refuses that because a `per` limit needs a `seen` rule (R8a). The original cases stay unchanged and their results stay published. Three new cases do the same after a lookup, and run on every tool that ran the originals. The results page says all of this.
 
@@ -143,7 +143,7 @@ Each one is reviewed and rerun by a second session before the next starts.
 - [x] **M2 The five rules.** **Done when** R5-R13a pass through the gateway, the shared cases meet the target in section 5, and the crash test passes through the gateway.
 - [x] **M3 Attack it.** The full suite in section 6, and the audit log. **Done when** every attack is shown both ways, or paired with an allowed action, and R19 passes.
 - [x] **M4 Compare and explain.** wholerun joins the shared comparison. README (which now says we decided not to build a gateway), quickstart, threat model, limits, and a one-page site for wholerun.dev, all local. **Done when** section 5 passes from a fresh clone, except the new-user check.
-- [ ] **M5 Release.** The new-user check passes first, with a person the owner chooses. The owner decides when, including anything the release should wait for. The owner approves the repo name, making it public, DNS, and the first tag. The repo is `github.com/wholerun/wholerun`, chosen on 2026-12-30. If the first CI run fails with `ThreadSanitizer: CHECK failed: tsan_rtl.cpp:94` and no `DATA RACE` report, that is the race detector failing its own check: seen once in `TestBinaryRulesCrash`, on a Mac with almost full swap, cause unknown. Keep the full output and the memory figures, and do not add a retry or ignore exit status 66 for it, which could hide real races.
+- [ ] **M5 Release.** The owner skipped the new-user check on 2026-12-30, so nobody outside the project has tried the README. The owner decides when, including anything the release should wait for. The owner approves the repo name, making it public, DNS, and the first tag. The repo is `github.com/wholerun/wholerun`, chosen on 2026-12-30. If the first CI run fails with `ThreadSanitizer: CHECK failed: tsan_rtl.cpp:94` and no `DATA RACE` report, that is the race detector failing its own check: seen once in `TestBinaryRulesCrash`, on a Mac with almost full swap, cause unknown. Keep the full output and the memory figures, and do not add a retry or ignore exit status 66 for it, which could hide real races.
 - [ ] **M6 Use it in Inspected by AI.** Put wholerun in front of that agent's tools with the agent's own controls off, and measure the same attacks. Planned separately in that repo.
 
 Only code that a requirement needs is brought over from the earlier private prototype.
