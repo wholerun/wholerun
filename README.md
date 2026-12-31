@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/banner-dark.svg">
+  <img alt="wholerun: rules for an AI agent's whole run" src="docs/images/banner-light.svg">
+</picture>
+
 # wholerun
 
 A small gateway that enforces rules across an AI agent's whole run, not one tool call at a time.
