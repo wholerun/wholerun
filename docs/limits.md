@@ -45,7 +45,7 @@ The [attacks we tried](attacks.md) are listed with the gaps we know of. That lis
 
 `send_principal: true` on a server requires `token_env`. It sends the run's principal in one `Wholerun-Principal` header on every request for a call, including sub-agent calls. Startup requests carry none. It is off by default because principals can be personal data. The tool server must check the token first, refuse a call without the header, and enforce its own access rules with the value. The header is not signed, so anyone holding the token can send any principal.
 
-With this setting on any server, new runs need principals made of visible ASCII without spaces. A restored run with another kind of principal cannot call that server; its other servers still work. The principal and refusal text are absent from logs and audit records. Both settings are on main and not yet in a release.
+With this setting on any server, new runs need principals made of visible ASCII without spaces. A restored run with another kind of principal cannot call that server; its other servers still work. The principal and refusal text are absent from logs and audit records. Both settings need v0.2.0 or newer.
 
 ### Limits on totals
 - **A limit with `per` needs a `seen` rule.** Otherwise the same order, spelled another way, could get a new total. So wholerun refuses refunds on orders that the run was never shown, including legitimate ones.
