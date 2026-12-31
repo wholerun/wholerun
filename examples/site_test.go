@@ -24,7 +24,7 @@ func TestSite(t *testing.T) {
 	if len(code) != 2 || html.UnescapeString(code[1]) != read("settings.json") {
 		t.Fatal("site settings differ from the example")
 	}
-	goImport := `<meta name="go-import" content="wholerun.dev git https://repo-address.invalid">`
+	goImport := `<meta name="go-import" content="wholerun.dev git https://github.com/wholerun/wholerun">`
 	remote := regexp.MustCompile(`(?i)(?:https?:)?//`)
 	resource := regexp.MustCompile(`(?i)(?:\bsrc\s*=\s*["']?([^"'\s>]+)|\bhref\s*=\s*["']([^"']+)["'])`)
 	cssResource := regexp.MustCompile(`(?i)(?:@import\s+(?:url\(\s*)?|url\(\s*)["']?([^"'\s;)]+)`)

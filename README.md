@@ -39,7 +39,14 @@ All of them, with the reasons: [Threat model and limits](docs/limits.md).
 
 You need Go 1.21 or newer (it fetches the version it needs) and `curl`, on macOS or Linux. Everything stays on your computer. No accounts or keys.
 
-**1. Build and start.** Run this in the folder of this repo. It starts a small demo shop that enforces nothing, and wholerun in front of it. The first build downloads Go packages, and Go itself if yours is older, so it can take a couple of minutes.
+Get the code:
+
+```sh
+git clone https://github.com/wholerun/wholerun
+cd wholerun
+```
+
+**1. Build and start.** This starts a small demo shop that enforces nothing, and wholerun in front of it. The first build downloads Go packages, and Go itself if yours is older, so it can take a couple of minutes.
 
 <!-- quickstart -->
 ```sh

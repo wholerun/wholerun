@@ -18,7 +18,7 @@
   <meta property="og:image:alt" content="Two refunds of $90 each pass a $100 limit. Unless something counts the whole run.">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="stylesheet" href="/style.css">
-  <meta name="go-import" content="wholerun.dev git https://repo-address.invalid"> <!-- Placeholder: replace repo-address.invalid everywhere in site/ before release (M5). -->
+  <meta name="go-import" content="wholerun.dev git https://github.com/wholerun/wholerun">
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -27,7 +27,7 @@
     <nav aria-label="Main navigation">
       <a href="#limits">Limits</a>
       <a href="#compare">Compare</a>
-      <a href="https://repo-address.invalid">Source</a>
+      <a href="https://github.com/wholerun/wholerun">Source</a>
     </nav>
   </header>
   <main id="main">
@@ -63,7 +63,7 @@
         <dt>Refund $10</dt><dd><code>{"refunded_cents":1000,"total_cents":10000}</code></dd>
       </dl>
     </section>
-    <p class="next-links"><a href="https://repo-address.invalid#quickstart">Try it in the quickstart</a><a href="#limits">Know its limits first</a></p>
+    <p class="next-links"><a href="https://github.com/wholerun/wholerun#quickstart">Try it in the quickstart</a><a href="#limits">Know its limits first</a></p>
 
     <section aria-labelledby="rules">
       <h2 id="rules">Five rules</h2>
@@ -99,7 +99,7 @@
 
     <section aria-labelledby="compare">
       <h2 id="compare">You may not need it</h2>
-      <p><a href="https://github.com/agentgateway/agentgateway">agentgateway</a> can enforce all five rules with configuration alone, and it does far more. If you already run it, use that. We wrote down <a href="https://repo-address.invalid/blob/main/RECIPE.md">how</a>.</p>
+      <p><a href="https://github.com/agentgateway/agentgateway">agentgateway</a> can enforce all five rules with configuration alone, and it does far more. If you already run it, use that. We wrote down <a href="https://github.com/wholerun/wholerun/blob/main/RECIPE.md">how</a>.</p>
       <div class="table-scroll" tabindex="0" role="region" aria-label="Comparison results">
         <table>
           <caption>What we measured on 28 December 2026. We set up both tools ourselves.</caption>
@@ -112,7 +112,7 @@
           </tbody>
         </table>
       </div>
-      <p>Three of wholerun's nine are cases we added after it failed the original versions. The <a href="https://repo-address.invalid/blob/main/docs/comparison.md">comparison</a> explains the failures, and where agentgateway is better: scale, authentication, transports, maturity, and support.</p>
+      <p>Three of wholerun's nine are cases we added after it failed the original versions. The <a href="https://github.com/wholerun/wholerun/blob/main/docs/comparison.md">comparison</a> explains the failures, and where agentgateway is better: scale, authentication, transports, maturity, and support.</p>
     </section>
 
     <section aria-labelledby="limits">
@@ -125,17 +125,17 @@
         <li>A limit per order needs a lookup first. Refunds on orders the run was never shown are refused, even legitimate ones.</li>
         <li>It does not detect prompt injection. It limits what an agent can do after one works.</li>
       </ul>
-      <p><a href="https://repo-address.invalid/blob/main/docs/limits.md">Threat model and all limits</a></p>
+      <p><a href="https://github.com/wholerun/wholerun/blob/main/docs/limits.md">Threat model and all limits</a></p>
     </section>
 
     <section aria-labelledby="try">
       <h2 id="try">Try it</h2>
       <p>The quickstart runs a demo shop on your own computer. You need Go and curl. No accounts or keys.</p>
       <ul class="links">
-        <li><a href="https://repo-address.invalid#quickstart">Open the quickstart</a></li>
-        <li><a href="https://repo-address.invalid/blob/main/docs/attacks.md">Attacks we tried</a></li>
-        <li><a href="https://repo-address.invalid/blob/main/docs/audit-format.md">The audit log</a></li>
-        <li><a href="https://repo-address.invalid/blob/main/RESULTS.md">Full test results</a></li>
+        <li><a href="https://github.com/wholerun/wholerun#quickstart">Open the quickstart</a></li>
+        <li><a href="https://github.com/wholerun/wholerun/blob/main/docs/attacks.md">Attacks we tried</a></li>
+        <li><a href="https://github.com/wholerun/wholerun/blob/main/docs/audit-format.md">The audit log</a></li>
+        <li><a href="https://github.com/wholerun/wholerun/blob/main/RESULTS.md">Full test results</a></li>
       </ul>
     </section>
   </main>
